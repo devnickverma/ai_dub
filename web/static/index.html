@@ -125,27 +125,45 @@
         <!-- Horizontal 6-Stage Stepper -->
         <div class="grid grid-cols-6 gap-2 mb-2.5" id="stepper">
           <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="1">
-            <div class="text-[10px] font-mono text-zinc-500">01</div>
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-[10px] font-mono text-zinc-500">01</span>
+              <span class="step-time text-[10px] font-mono text-zinc-400"></span>
+            </div>
             <div class="font-medium text-zinc-300 truncate">Demucs</div>
           </div>
           <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="2">
-            <div class="text-[10px] font-mono text-zinc-500">02</div>
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-[10px] font-mono text-zinc-500">02</span>
+              <span class="step-time text-[10px] font-mono text-zinc-400"></span>
+            </div>
             <div class="font-medium text-zinc-300 truncate">Diarization</div>
           </div>
           <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="3">
-            <div class="text-[10px] font-mono text-zinc-500">03</div>
-            <div class="font-medium text-zinc-300 truncate">OCR / Script</div>
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-[10px] font-mono text-zinc-500">03</span>
+              <span class="step-time text-[10px] font-mono text-zinc-400"></span>
+            </div>
+            <div id="stage-3-title" class="font-medium text-zinc-300 truncate">OCR / Script</div>
           </div>
           <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="4">
-            <div class="text-[10px] font-mono text-zinc-500">04</div>
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-[10px] font-mono text-zinc-500">04</span>
+              <span class="step-time text-[10px] font-mono text-zinc-400"></span>
+            </div>
             <div class="font-medium text-zinc-300 truncate">Polish</div>
           </div>
           <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="5">
-            <div class="text-[10px] font-mono text-zinc-500">05</div>
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-[10px] font-mono text-zinc-500">05</span>
+              <span class="step-time text-[10px] font-mono text-zinc-400"></span>
+            </div>
             <div class="font-medium text-zinc-300 truncate">IndexTTS-2.5</div>
           </div>
           <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="6">
-            <div class="text-[10px] font-mono text-zinc-500">06</div>
+            <div class="flex items-center justify-between gap-1">
+              <span class="text-[10px] font-mono text-zinc-500">06</span>
+              <span class="step-time text-[10px] font-mono text-zinc-400"></span>
+            </div>
             <div class="font-medium text-zinc-300 truncate">Mix &amp; Mux</div>
           </div>
         </div>
@@ -159,7 +177,10 @@
         <div id="log-drawer" class="hidden mt-3 border border-zinc-800 rounded bg-zinc-950">
           <div class="px-3 py-1.5 border-b border-zinc-800 flex items-center justify-between text-[11px] font-mono text-zinc-400">
             <span>LIVE PIPELINE STDOUT</span>
-            <button onclick="clearLogs()" class="hover:text-zinc-200">Clear</button>
+            <div class="flex items-center gap-3">
+              <button id="btn-copy-logs" onclick="copyLogs()" class="hover:text-zinc-200 transition">Copy Logs</button>
+              <button onclick="clearLogs()" class="hover:text-zinc-200 transition">Clear</button>
+            </div>
           </div>
           <pre id="log-output" class="h-44 overflow-y-auto p-3 text-[11px] font-mono text-zinc-300 leading-relaxed whitespace-pre-wrap select-text"></pre>
         </div>
@@ -290,6 +311,7 @@
       pollHandle: null,
       lastLogId: -1,
       seenLogIds: new Set(),
+      stageTimings: {},
       scriptDoc: null,
       toastTimer: null,
     };
@@ -402,7 +424,14 @@
         stopPolling();
       }
 
+      if (snap.stage_timings && typeof snap.stage_timings === 'object') {
+        state.stageTimings = snap.stage_timings;
+      }
+      if (snap.script_source && isRunning) {
+        updateStage3Label(snap.script_source);
+      }
       if (snap.progress) applyProgress(snap.progress);
+      renderStageTimings();
       updateTopStatusBar(snap);
 
       if (Array.isArray(snap.logs)) {
@@ -502,6 +531,9 @@
           `Running: ${fname} — Stage ${prog.stage || 1}/6: ${prog.label || 'Working'}${prog.detail ? ` (${prog.detail})` : ''}`;
       }
 
+      if (prog.stage_timings && typeof prog.stage_timings === 'object') {
+        state.stageTimings = prog.stage_timings;
+      }
       const curStage = prog.stage || 0;
       document.querySelectorAll('#stepper .step-item').forEach((el) => {
         const s = parseInt(el.dataset.stage, 10);
@@ -513,6 +545,35 @@
           el.className = 'step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs';
         }
       });
+      renderStageTimings();
+    }
+
+    function formatDur(sec) {
+      if (typeof sec !== 'number' || !isFinite(sec)) return '';
+      if (sec >= 60) {
+        const m = Math.floor(sec / 60);
+        const s = Math.round(sec % 60);
+        return `${m}m ${String(s).padStart(2, '0')}s`;
+      }
+      return `${sec.toFixed(1)}s`;
+    }
+
+    function renderStageTimings() {
+      document.querySelectorAll('#stepper .step-item').forEach((el) => {
+        const s = el.dataset.stage;
+        const badge = el.querySelector('.step-time');
+        if (!badge) return;
+        const val = state.stageTimings ? state.stageTimings[s] : undefined;
+        badge.textContent = typeof val === 'number' ? formatDur(val) : '';
+      });
+    }
+
+    function updateStage3Label(src) {
+      const titleEl = document.getElementById('stage-3-title');
+      if (!titleEl) return;
+      if (src === 'audio') titleEl.textContent = 'Speech (Whisper)';
+      else if (src === 'ocr') titleEl.textContent = 'OCR (Subtitles)';
+      else titleEl.textContent = 'OCR / Script';
     }
 
     function renderTimer(sec) {
@@ -537,6 +598,45 @@
 
     function clearLogs() {
       document.getElementById('log-output').textContent = '';
+    }
+
+    async function copyLogs() {
+      const btn = document.getElementById('btn-copy-logs');
+      const videoName = state.selectedVideo ? state.selectedVideo.relative_path : 'None';
+      const modeLabel = state.mode === 'preview_60s' ? '60s Preview' : 'Full Video';
+      const stageNames = { '1': 'Demucs', '2': 'Diarization', '3': 'Script', '4': 'Polish', '5': 'IndexTTS-2.5', '6': 'Mix & Mux' };
+      const timingLines = Object.keys(stageNames)
+        .filter(k => typeof state.stageTimings?.[k] === 'number')
+        .map(k => `  Stage ${k} (${stageNames[k]}): ${formatDur(state.stageTimings[k])}`);
+      const totalSec = Object.values(state.stageTimings || {}).reduce((a, b) => a + (typeof b === 'number' ? b : 0), 0);
+      if (timingLines.length > 0) {
+        timingLines.push(`  Total: ${formatDur(totalSec)}`);
+      }
+      const stdoutText = document.getElementById('log-output').textContent || '(no logs)';
+      const report = [
+        '=== AI DUBBING STUDIO DEBUG REPORT ===',
+        `Video: ${videoName}`,
+        `Mode: ${modeLabel}`,
+        `Script Source: ${state.scriptSource}`,
+        `Status: ${state.jobStatus.toUpperCase()}`,
+        'Stage Timings:',
+        ...(timingLines.length > 0 ? timingLines : ['  (no stage timings yet)']),
+        '',
+        '--- STDOUT / STDERR ---',
+        stdoutText.trimEnd(),
+      ].join('\n');
+
+      try {
+        await navigator.clipboard.writeText(report);
+        btn.textContent = 'Copied!';
+        btn.classList.add('text-emerald-400');
+        setTimeout(() => {
+          btn.textContent = 'Copy Logs';
+          btn.classList.remove('text-emerald-400');
+        }, 2000);
+      } catch (err) {
+        showToast('Clipboard copy failed: ' + err, 'error');
+      }
     }
 
     function toggleLogDrawer() {
@@ -669,6 +769,7 @@
           ? 'px-2 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition'
           : 'px-2 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition';
       });
+      updateStage3Label(src);
       updateTopStatusBar(null);
     }
 

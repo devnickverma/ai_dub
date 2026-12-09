@@ -53,6 +53,7 @@ def emit_progress(
     percent: Optional[int] = None,
     detail: str = "",
     callback: Optional[ProgressCallback] = None,
+    stage_timings: Optional[dict[str, float]] = None,
 ) -> None:
     """Emit a structured @@PROGRESS JSON event line for SSE streaming."""
     if percent is None:
@@ -61,7 +62,7 @@ def emit_progress(
         frac = (current / total) if total > 0 else 0.0
         percent = int(min(100, max(0, round(base + span * frac))))
 
-    payload = {
+    payload: dict[str, Any] = {
         "stage": stage,
         "total_stages": TOTAL_STAGES,
         "label": label,
@@ -70,9 +71,37 @@ def emit_progress(
         "percent": percent,
         "detail": detail,
     }
+    if stage_timings is not None:
+        payload["stage_timings"] = dict(stage_timings)
     print(f"@@PROGRESS {json.dumps(payload, ensure_ascii=False)}", flush=True)
     if callback is not None:
         callback(payload)
+
+
+def _fmt_dur(sec: float) -> str:
+    if sec >= 60:
+        m = int(sec // 60)
+        s = int(round(sec % 60))
+        return f"{m}m {s:02d}s"
+    return f"{sec:.1f}s"
+
+
+def _print_timing_summary(stage_timings: dict[str, float], total_s: float) -> None:
+    names = {
+        "1": "Demucs",
+        "2": "Deepgram",
+        "3": "Script",
+        "4": "Polish",
+        "5": "IndexTTS-2.5",
+        "6": "Mix & Mux",
+    }
+    parts = [
+        f"Stage {k} ({names[k]}): {_fmt_dur(stage_timings[k])}"
+        for k in ("1", "2", "3", "4", "5", "6")
+        if k in stage_timings
+    ]
+    parts.append(f"Total: {_fmt_dur(total_s)}")
+    log("[TIMING] " + " | ".join(parts))
 
 
 def log(msg: str) -> None:
@@ -481,6 +510,14 @@ def run_pipeline(
             )
         resolved_video = input_files[0]
 
+    t_pipeline_start = time.time()
+    stage_timings: dict[str, float] = {}
+
+    if torch.cuda.is_available():
+        log(f"Device: CUDA ({torch.cuda.get_device_name(0)})")
+    else:
+        log("⚠️ WARNING: CUDA not available — running on CPU!")
+
     video_stem = os.path.splitext(os.path.basename(resolved_video))[0]
     log(f"Input video: {resolved_video} (stem: {video_stem})")
 
@@ -496,47 +533,57 @@ def run_pipeline(
     )
     editable_script_path = os.path.join(work_dir, "editable_script.json")
 
-    vocals_path = os.path.join(work_dir, "separated/htdemucs/raw_audio/vocals.wav")
-    bg_music_path = os.path.join(work_dir, "separated/htdemucs/raw_audio/no_vocals.wav")
+    is_preview = test_seconds > 0
+    stem_subdir = f"separated_preview_{int(test_seconds)}s" if is_preview else "separated"
+    raw_audio_name = f"raw_audio_preview_{int(test_seconds)}s.wav" if is_preview else "raw_audio.wav"
+    raw_stem = os.path.splitext(raw_audio_name)[0]
+    vocals_path = os.path.join(work_dir, stem_subdir, "htdemucs", raw_stem, "vocals.wav")
+    bg_music_path = os.path.join(work_dir, stem_subdir, "htdemucs", raw_stem, "no_vocals.wav")
+    if resume_from_script and not os.path.exists(vocals_path):
+        vocals_path = os.path.join(work_dir, "separated/htdemucs/raw_audio/vocals.wav")
+        bg_music_path = os.path.join(work_dir, "separated/htdemucs/raw_audio/no_vocals.wav")
+
+    stage3_label = (
+        "Speech (Whisper)" if script_source == "audio"
+        else ("OCR (Subtitles)" if script_source == "ocr" else "OCR / Script")
+    )
 
     if not resume_from_script:
         # ------------------------------------------------------------------
         # Stage 1/6: Demucs Vocal & BGM Separation
         # ------------------------------------------------------------------
-        emit_progress(1, "Demucs", 0, 1, detail="Checking separated stems...", callback=progress_cb)
+        t_s1 = time.time()
+        emit_progress(1, "Demucs", 0, 1, detail="Checking separated stems...", callback=progress_cb, stage_timings=stage_timings)
         if not os.path.exists(vocals_path):
             log("1/6: Separating vocals from background music & SFX (Demucs)...")
-            raw_audio = os.path.join(work_dir, "raw_audio.wav")
-            subprocess.run(
-                [
-                    "ffmpeg", "-y", "-i", resolved_video,
-                    "-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2",
-                    raw_audio,
-                ],
-                check=True,
-            )
+            raw_audio = os.path.join(work_dir, raw_audio_name)
+            ff_cmd = ["ffmpeg", "-y", "-i", resolved_video]
+            if is_preview:
+                ff_cmd.extend(["-t", str(test_seconds + 2)])
+            ff_cmd.extend(["-vn", "-acodec", "pcm_s16le", "-ar", "44100", "-ac", "2", raw_audio])
+            subprocess.run(ff_cmd, check=True)
             demucs_bin = os.path.join(DEFAULT_VENV_BIN, "demucs")
             if not os.path.exists(demucs_bin):
                 demucs_bin = "demucs"
-            subprocess.run(
-                [
-                    demucs_bin,
-                    "--two-stems=vocals",
-                    "-o",
-                    os.path.join(work_dir, "separated"),
-                    raw_audio,
-                ],
-                check=True,
-            )
+            demucs_cmd = [demucs_bin, "--two-stems=vocals"]
+            if torch.cuda.is_available():
+                demucs_cmd.extend(["-d", "cuda"])
+            demucs_cmd.extend(["-o", os.path.join(work_dir, stem_subdir), raw_audio])
+            subprocess.run(demucs_cmd, check=True)
         else:
             log("1/6: Using cached separated vocals...")
-        emit_progress(1, "Demucs", 1, 1, detail="Vocals & BGM ready", callback=progress_cb)
+        stage_timings["1"] = round(time.time() - t_s1, 1)
+        emit_progress(1, "Demucs", 1, 1, detail=f"Vocals & BGM ready ({stage_timings['1']}s)", callback=progress_cb, stage_timings=stage_timings)
 
         # ------------------------------------------------------------------
         # Stage 2/6: Deepgram Speaker Diarization
         # ------------------------------------------------------------------
-        emit_progress(2, "Diarization", 0, 1, detail="Running speaker diarization...", callback=progress_cb)
-        cache_utts_path = os.path.join(work_dir, "utterances_cache.json")
+        t_s2 = time.time()
+        emit_progress(2, "Diarization", 0, 1, detail="Running speaker diarization...", callback=progress_cb, stage_timings=stage_timings)
+        cache_utts_path = os.path.join(
+            work_dir,
+            f"utterances_cache_{int(test_seconds)}s.json" if is_preview else "utterances_cache.json",
+        )
         if not os.path.exists(cache_utts_path):
             log("2/6: Identifying speakers with Deepgram...")
             dg_client = DeepgramClient(api_key=os.environ.get("DEEPGRAM_API_KEY"))
@@ -564,12 +611,14 @@ def run_pipeline(
             log("2/6: Using cached Deepgram speaker segments...")
             with open(cache_utts_path, "r", encoding="utf-8") as f:
                 dg_utterances = json.load(f)
-        emit_progress(2, "Diarization", 1, 1, detail=f"{len(dg_utterances)} speaker turns", callback=progress_cb)
+        stage_timings["2"] = round(time.time() - t_s2, 1)
+        emit_progress(2, "Diarization", 1, 1, detail=f"{len(dg_utterances)} speaker turns ({stage_timings['2']}s)", callback=progress_cb, stage_timings=stage_timings)
 
         # ------------------------------------------------------------------
         # Stage 3/6: Auto-Detect Burned-In Subtitles (OCR) vs. Whisper Audio
         # ------------------------------------------------------------------
-        emit_progress(3, "OCR / Script", 0, 100, detail="Detecting script source...", callback=progress_cb)
+        t_s3 = time.time()
+        emit_progress(3, stage3_label, 0, 100, detail="Resolving script source...", callback=progress_cb, stage_timings=stage_timings)
         log(f"3/6: Resolving script source (mode={script_source})...")
         ocr_cache_path = os.path.join(
             work_dir,
@@ -616,15 +665,24 @@ def run_pipeline(
 
         if not used_ocr_subs:
             log(" -> Using Whisper (turbo) audio transcription...")
-            whisper_cache_path = os.path.join(work_dir, "whisper_utts_cache.json")
+            whisper_cache_path = os.path.join(
+                work_dir,
+                f"whisper_utts_cache_{int(test_seconds)}s.json" if is_preview else "whisper_utts_cache.json",
+            )
             if os.path.exists(whisper_cache_path):
                 with open(whisper_cache_path, "r", encoding="utf-8") as f:
                     utterances_data = json.load(f)
+                log(f" -> Loaded {len(utterances_data)} cached Whisper utterances.")
             else:
                 import whisper
 
+                log(" -> Loading Whisper (turbo) model...")
+                emit_progress(3, stage3_label, 15, 100, detail="Loading Whisper turbo model...", callback=progress_cb, stage_timings=stage_timings)
+                t_wh = time.time()
                 w_model = whisper.load_model("turbo")
-                w_res = w_model.transcribe(vocals_path, fp16=torch.cuda.is_available())
+                log(" -> Transcribing audio with Whisper (turbo)...")
+                emit_progress(3, stage3_label, 40, 100, detail="Transcribing audio (Whisper turbo)...", callback=progress_cb, stage_timings=stage_timings)
+                w_res = w_model.transcribe(vocals_path, fp16=torch.cuda.is_available(), verbose=False)
                 utterances_data = [
                     {
                         "speaker": assign_speaker(seg["start"], seg["end"], dg_utterances),
@@ -639,7 +697,7 @@ def run_pipeline(
                 torch.cuda.empty_cache()
                 with open(whisper_cache_path, "w", encoding="utf-8") as f:
                     json.dump(utterances_data, f, indent=2, ensure_ascii=False)
-            log(f" -> Transcribed {len(utterances_data)} utterances via Whisper.")
+                log(f" -> Whisper transcription finished in {time.time() - t_wh:.1f}s ({len(utterances_data)} segments).")
 
         full_vocals = AudioSegment.from_wav(vocals_path)
         if used_ocr_subs:
@@ -651,11 +709,13 @@ def run_pipeline(
 
         line_acoustics = _compute_acoustics(full_vocals, utterances_data)
         speaker_refs = _build_speaker_refs(work_dir, full_vocals, dg_utterances, utterances_data)
-        emit_progress(3, "OCR / Script", 100, 100, detail=f"{len(utterances_data)} lines extracted", callback=progress_cb)
+        stage_timings["3"] = round(time.time() - t_s3, 1)
+        emit_progress(3, stage3_label, 100, 100, detail=f"{len(utterances_data)} lines extracted ({stage_timings['3']}s)", callback=progress_cb, stage_timings=stage_timings)
 
         # ------------------------------------------------------------------
         # Stage 4/6: Script Preparation (Gemini Polish / Translation)
         # ------------------------------------------------------------------
+        t_s4 = time.time()
         target_utts = [
             (idx, u)
             for idx, u in enumerate(utterances_data)
@@ -854,7 +914,8 @@ def run_pipeline(
         with open(editable_script_path, "w", encoding="utf-8") as f:
             json.dump(script_doc, f, indent=2, ensure_ascii=False)
         log(f" -> Saved editable script ({len(editable_lines)} lines) to {editable_script_path}")
-        emit_progress(4, "Polish", 1, 1, detail=f"{len(editable_lines)} lines ready", callback=progress_cb)
+        stage_timings["4"] = round(time.time() - t_s4, 1)
+        emit_progress(4, "Polish", 1, 1, detail=f"{len(editable_lines)} lines ready ({stage_timings['4']}s)", callback=progress_cb, stage_timings=stage_timings)
 
         if extract_only:
             emit_progress(
@@ -865,13 +926,16 @@ def run_pipeline(
                 percent=100,
                 detail="Script extraction complete (ready for review)",
                 callback=progress_cb,
+                stage_timings=stage_timings,
             )
+            _print_timing_summary(stage_timings, time.time() - t_pipeline_start)
             log(f"\nScript extraction complete! Edit at: {editable_script_path}")
             return {
                 "status": "extracted",
                 "video_stem": video_stem,
                 "script_path": editable_script_path,
                 "line_count": len(editable_lines),
+                "stage_timings": stage_timings,
             }
     else:
         # Resume from user-edited script JSON (Stages 5-6)
@@ -914,8 +978,9 @@ def run_pipeline(
     # ------------------------------------------------------------------
     # Stage 5/6: IndexTTS-2.5 Synthesis with Silence Trimming & Duration Fit
     # ------------------------------------------------------------------
+    t_s5 = time.time()
     log("5/6: Synthesizing English dialogue with IndexTTS-2.5...")
-    emit_progress(5, "IndexTTS-2.5", 0, max(1, len(target_utts)), detail="Loading IndexTTS-2.5...", callback=progress_cb)
+    emit_progress(5, "IndexTTS-2.5", 0, max(1, len(target_utts)), detail="Loading IndexTTS-2.5...", callback=progress_cb, stage_timings=stage_timings)
 
     from indextts.infer_v2_5 import IndexTTS2
 
@@ -1028,8 +1093,10 @@ def run_pipeline(
     # ------------------------------------------------------------------
     # Stage 6/6: Non-Verbal Vocal Preservation, Sidechain BGM Ducking & Mux
     # ------------------------------------------------------------------
+    stage_timings["5"] = round(time.time() - t_s5, 1)
+    t_s6 = time.time()
     log("6/6: Preserving non-verbal vocals, ducking BGM & rendering final video...")
-    emit_progress(6, "Mix & Mux", 0, 3, detail="Building non-verbal vocal track...", callback=progress_cb)
+    emit_progress(6, "Mix & Mux", 0, 3, detail="Building non-verbal vocal track...", callback=progress_cb, stage_timings=stage_timings)
 
     dub_only_path = os.path.join(work_dir, "dub_hybrid_track.wav")
     final_dub_track.export(dub_only_path, format="wav")
@@ -1110,13 +1177,16 @@ def run_pipeline(
         shutil.copy2(output_video, drive_out_path)
         log(f"Auto-saved to Google Drive: {drive_out_path}")
 
-    emit_progress(6, "Mix & Mux", 3, 3, percent=100, detail="Render complete", callback=progress_cb)
+    stage_timings["6"] = round(time.time() - t_s6, 1)
+    _print_timing_summary(stage_timings, time.time() - t_pipeline_start)
+    emit_progress(6, "Mix & Mux", 3, 3, percent=100, detail="Render complete", callback=progress_cb, stage_timings=stage_timings)
     return {
         "status": "completed",
         "video_stem": video_stem,
         "output_video": output_video,
         "drive_output_video": drive_out_path,
         "script_path": editable_script_path,
+        "stage_timings": stage_timings,
     }
 
 

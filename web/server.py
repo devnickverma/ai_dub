@@ -56,6 +56,7 @@ class JobManager:
         self.finished_at: Optional[float] = None
         self.return_code: Optional[int] = None
         self.output_video_path: str = ""
+        self.stage_timings: dict[str, float] = {}
         self._cancelled_by_user: bool = False
         self._next_log_id: int = 1
         self.progress: dict[str, Any] = {
@@ -95,6 +96,7 @@ class JobManager:
                 "elapsed_s": elapsed,
                 "return_code": self.return_code,
                 "output_video_path": self.output_video_path,
+                "stage_timings": dict(self.stage_timings),
                 "progress": dict(self.progress),
                 "logs": filtered_logs,
                 "last_log_id": last_id,
@@ -181,6 +183,7 @@ class JobManager:
             self.finished_at = None
             self.return_code = None
             self.output_video_path = ""
+            self.stage_timings = {}
             self.logs.clear()
             self.progress = {
                 "stage": 1,
@@ -212,6 +215,8 @@ class JobManager:
                         with self._lock:
                             if self.process is proc and not self._cancelled_by_user:
                                 self.progress = prog
+                                if isinstance(prog.get("stage_timings"), dict):
+                                    self.stage_timings = dict(prog["stage_timings"])
                         self._broadcast("progress", prog)
                     except json.JSONDecodeError:
                         self._append_log(line)
@@ -263,6 +268,7 @@ class JobManager:
             self.status = "idle"
             self.finished_at = time.time()
             self.return_code = None
+            self.stage_timings = {}
             self.progress = {
                 "stage": 0,
                 "total_stages": 6,
