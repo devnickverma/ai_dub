@@ -18,7 +18,7 @@ from collections import deque
 from pathlib import Path
 from typing import Any, Optional
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from pydantic import BaseModel
 
@@ -306,7 +306,7 @@ def _safe_resolve_media(path: str) -> Path:
     return resolved
 
 
-def _range_file_response(file_path: Path, request: Request, download: bool = False) -> StreamingResponse | FileResponse:
+def _range_file_response(file_path: Path, request: Request, download: bool = False) -> Response:
     """Serve an MP4/video file with full HTTP Range (206) scrubbing support."""
     mime_type, _ = mimetypes.guess_type(str(file_path))
     media_type = mime_type or "video/mp4"
@@ -375,7 +375,7 @@ def _range_file_response(file_path: Path, request: Request, download: bool = Fal
 # Routes
 # ---------------------------------------------------------------------------
 
-@app.get("/", response_class=HTMLResponse)
+@app.get("/", response_class=HTMLResponse, response_model=None)
 async def serve_index() -> HTMLResponse:
     if not STATIC_INDEX.exists():
         raise HTTPException(status_code=404, detail="Frontend index.html not found.")
@@ -484,7 +484,7 @@ async def cancel_job() -> dict[str, Any]:
     return job_manager.cancel_job()
 
 
-@app.get("/api/jobs/stream")
+@app.get("/api/jobs/stream", response_model=None)
 async def stream_job_events(request: Request) -> StreamingResponse:
     """Server-Sent Events endpoint streaming live progress and logs."""
     loop = asyncio.get_running_loop()
@@ -551,22 +551,22 @@ async def save_script(video_stem: str, req: ScriptSaveRequest) -> dict[str, Any]
     return {"saved": True, "script_path": script_path, "line_count": len(updated["lines"])}
 
 
-@app.get("/api/media/original")
+@app.get("/api/media/original", response_model=None)
 async def stream_original_media(
     request: Request,
     path: str = Query(..., description="Absolute path to source video"),
-) -> StreamingResponse | FileResponse:
+) -> Response:
     file_path = _safe_resolve_media(path)
     return _range_file_response(file_path, request, download=False)
 
 
-@app.get("/api/media/dubbed")
+@app.get("/api/media/dubbed", response_model=None)
 async def stream_dubbed_media(
     request: Request,
     path: str = Query("", description="Absolute path to dubbed video"),
     video_stem: str = Query("", description="Optional video stem lookup"),
     download: bool = Query(False, description="Force attachment download"),
-) -> StreamingResponse | FileResponse:
+) -> Response:
     target = path
     if not target and video_stem:
         full_dub, preview_dub = _find_dubbed_file(video_stem)

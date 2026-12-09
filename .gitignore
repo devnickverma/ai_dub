@@ -26,9 +26,6 @@ separated/
 .env
 .env.*
 
-# Legacy local notebook
-ai_dub.ipynb
-
 # OS / IDE clutter
 .DS_Store
 Thumbs.db
