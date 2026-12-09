@@ -21,6 +21,9 @@ work_temp/
 output/
 input/
 separated/
+example_output/
+Example Output/
+demo/
 
 # Secrets & environment
 .env
