@@ -50,10 +50,14 @@ class JobManager:
         self.video_path: str = ""
         self.video_stem: str = ""
         self.mode: str = "preview_60s"
+        self.script_source: str = "auto"
         self.extract_only: bool = False
         self.started_at: Optional[float] = None
         self.finished_at: Optional[float] = None
         self.return_code: Optional[int] = None
+        self.output_video_path: str = ""
+        self._cancelled_by_user: bool = False
+        self._next_log_id: int = 1
         self.progress: dict[str, Any] = {
             "stage": 0,
             "total_stages": 6,
@@ -63,25 +67,37 @@ class JobManager:
             "percent": 0,
             "detail": "",
         }
-        self.logs: deque[str] = deque(maxlen=500)
+        self.logs: deque[dict[str, Any]] = deque(maxlen=300)
         self._subscribers: set[tuple[asyncio.AbstractEventLoop, asyncio.Queue]] = set()
 
-    def snapshot(self) -> dict[str, Any]:
+    def snapshot(self, since: int = -1) -> dict[str, Any]:
         with self._lock:
             elapsed = 0.0
             if self.started_at is not None:
                 end_t = self.finished_at if self.finished_at is not None else time.time()
                 elapsed = round(max(0.0, end_t - self.started_at), 1)
+            filtered_logs = [entry for entry in self.logs if entry["id"] > since]
+            last_id = self.logs[-1]["id"] if self.logs else since
             return {
                 "status": self.status,
                 "video_path": self.video_path,
                 "video_stem": self.video_stem,
                 "mode": self.mode,
+                "script_source": self.script_source,
                 "extract_only": self.extract_only,
+                "stage": self.progress.get("stage", 0),
+                "stage_label": self.progress.get("label", "Idle"),
+                "percent": self.progress.get("percent", 0),
+                "current": self.progress.get("current", 0),
+                "total": self.progress.get("total", 0),
+                "detail": self.progress.get("detail", ""),
+                "started_at": self.started_at,
                 "elapsed_s": elapsed,
                 "return_code": self.return_code,
+                "output_video_path": self.output_video_path,
                 "progress": dict(self.progress),
-                "logs": list(self.logs),
+                "logs": filtered_logs,
+                "last_log_id": last_id,
             }
 
     def subscribe(self, loop: asyncio.AbstractEventLoop) -> asyncio.Queue:
@@ -118,6 +134,7 @@ class JobManager:
         self,
         video_path: str,
         mode: str = "preview_60s",
+        script_source: str = "auto",
         extract_only: bool = False,
         resume_from_script: str = "",
     ) -> dict[str, Any]:
@@ -126,7 +143,7 @@ class JobManager:
                 raise HTTPException(status_code=409, detail="A dubbing job is already running.")
 
             python_bin = VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable
-            cmd = [python_bin, "-u", str(PIPELINE_SCRIPT)]
+            cmd = [python_bin, "-u", str(PIPELINE_SCRIPT), "--script-source", script_source]
             if video_path:
                 cmd.extend(["--input-video", video_path])
             if mode == "preview_60s":
@@ -153,14 +170,17 @@ class JobManager:
                 popen_kwargs["start_new_session"] = True
 
             self.process = subprocess.Popen(cmd, **popen_kwargs)
+            self._cancelled_by_user = False
             self.status = "running"
             self.video_path = video_path
             self.video_stem = Path(video_path).stem if video_path else ""
             self.mode = mode
+            self.script_source = script_source
             self.extract_only = extract_only
             self.started_at = time.time()
             self.finished_at = None
             self.return_code = None
+            self.output_video_path = ""
             self.logs.clear()
             self.progress = {
                 "stage": 1,
@@ -169,17 +189,16 @@ class JobManager:
                 "current": 0,
                 "total": 0,
                 "percent": 1,
-                "detail": f"Launching pipeline ({mode})...",
+                "detail": f"Launching pipeline ({mode}, {script_source})...",
             }
 
         self._broadcast("status", self.snapshot())
-        t = threading.Thread(target=self._reader_thread, daemon=True)
+        t = threading.Thread(target=self._reader_thread, args=(self.process,), daemon=True)
         t.start()
         return self.snapshot()
 
-    def _reader_thread(self) -> None:
-        proc = self.process
-        if proc is None or proc.stdout is None:
+    def _reader_thread(self, proc: subprocess.Popen) -> None:
+        if proc.stdout is None:
             return
         try:
             for raw_line in iter(proc.stdout.readline, ""):
@@ -191,56 +210,88 @@ class JobManager:
                     try:
                         prog = json.loads(json_part)
                         with self._lock:
-                            self.progress = prog
+                            if self.process is proc and not self._cancelled_by_user:
+                                self.progress = prog
                         self._broadcast("progress", prog)
                     except json.JSONDecodeError:
                         self._append_log(line)
                 else:
+                    if "Dubbed video saved locally at:" in line:
+                        out_p = line.split("Dubbed video saved locally at:", 1)[1].strip()
+                        with self._lock:
+                            self.output_video_path = out_p
+                    elif "Auto-saved to Google Drive:" in line:
+                        drive_p = line.split("Auto-saved to Google Drive:", 1)[1].strip()
+                        with self._lock:
+                            if not self.output_video_path or not os.path.exists(self.output_video_path):
+                                self.output_video_path = drive_p
                     self._append_log(line)
         finally:
             rc = proc.wait()
             with self._lock:
+                if self._cancelled_by_user or self.process is not proc:
+                    return
                 self.return_code = rc
                 self.finished_at = time.time()
-                if self.status == "cancelled":
-                    pass
-                elif rc == 0:
+                if rc == 0:
                     self.status = "completed"
                     self.progress["percent"] = 100
+                    if not self.output_video_path and self.video_stem and not self.extract_only:
+                        full_dub, preview_dub = _find_dubbed_file(self.video_stem)
+                        self.output_video_path = (
+                            (preview_dub or full_dub or "")
+                            if self.mode == "preview_60s"
+                            else (full_dub or preview_dub or "")
+                        )
                 else:
                     self.status = "failed"
             self._broadcast("status", self.snapshot())
 
     def _append_log(self, line: str) -> None:
         with self._lock:
-            self.logs.append(line)
-        self._broadcast("log", {"line": line})
+            entry = {"id": self._next_log_id, "line": line}
+            self._next_log_id += 1
+            self.logs.append(entry)
+        self._broadcast("log", entry)
 
     def cancel_job(self) -> dict[str, Any]:
         with self._lock:
             proc = self.process
-            if self.status != "running" or proc is None or proc.poll() is not None:
-                return {"cancelled": False, "message": "No active job to cancel."}
-            self.status = "cancelled"
+            was_running = self.status == "running" and proc is not None and proc.poll() is None
+            self._cancelled_by_user = True
+            self.process = None
+            self.status = "idle"
+            self.finished_at = time.time()
+            self.return_code = None
+            self.progress = {
+                "stage": 0,
+                "total_stages": 6,
+                "label": "Idle",
+                "current": 0,
+                "total": 0,
+                "percent": 0,
+                "detail": "Job cancelled by user.",
+            }
 
-        try:
-            if os.name == "posix":
-                os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
-            else:
-                proc.terminate()
+        if was_running and proc is not None:
             try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
                 if os.name == "posix":
-                    os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
                 else:
-                    proc.kill()
-        except Exception as e:
-            self._append_log(f"[cancel] Warning while stopping process: {e}")
+                    proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    if os.name == "posix":
+                        os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+                    else:
+                        proc.kill()
+            except Exception as e:
+                self._append_log(f"[cancel] Warning while stopping process: {e}")
 
-        self._append_log("[cancel] Job terminated by user.")
+        self._append_log("Job cancelled by user.")
         self._broadcast("status", self.snapshot())
-        return {"cancelled": True, "status": "cancelled"}
+        return {"cancelled": was_running, "status": "idle"}
 
 
 job_manager = JobManager()
@@ -253,6 +304,7 @@ job_manager = JobManager()
 class StartJobRequest(BaseModel):
     video_path: str
     mode: str = "preview_60s"  # "preview_60s" | "full"
+    script_source: str = "auto"  # "auto" | "ocr" | "audio"
     extract_only: bool = False
     resume_from_script: bool = False
 
@@ -454,14 +506,16 @@ async def list_outputs() -> dict[str, Any]:
 
 
 @app.get("/api/jobs/status")
-async def get_job_status() -> dict[str, Any]:
-    return job_manager.snapshot()
+async def get_job_status(since: int = Query(-1, description="Return logs with id > since")) -> dict[str, Any]:
+    return job_manager.snapshot(since=since)
 
 
 @app.post("/api/jobs/start")
 async def start_job(req: StartJobRequest) -> dict[str, Any]:
     if req.mode not in ("preview_60s", "full"):
         raise HTTPException(status_code=400, detail="mode must be 'preview_60s' or 'full'")
+    if req.script_source not in ("auto", "ocr", "audio"):
+        raise HTTPException(status_code=400, detail="script_source must be 'auto', 'ocr', or 'audio'")
 
     resume_path = ""
     if req.resume_from_script:
@@ -474,6 +528,7 @@ async def start_job(req: StartJobRequest) -> dict[str, Any]:
     return job_manager.start_job(
         video_path=req.video_path,
         mode=req.mode,
+        script_source=req.script_source,
         extract_only=req.extract_only,
         resume_from_script=resume_path,
     )
@@ -492,19 +547,18 @@ async def stream_job_events(request: Request) -> StreamingResponse:
 
     async def event_generator():
         try:
-            # Initial state snapshot on connect
             init_snap = job_manager.snapshot()
-            yield f"event: status\ndata: {json.dumps(init_snap)}\n\n"
+            yield f"event: status\ndata: {json.dumps(init_snap, ensure_ascii=False)}\n\n"
             while True:
                 if await request.is_disconnected():
                     break
                 try:
-                    msg = await asyncio.wait_for(q.get(), timeout=15.0)
+                    msg = await asyncio.wait_for(q.get(), timeout=10.0)
                     ev = msg["event"]
                     payload = json.dumps(msg["data"], ensure_ascii=False)
                     yield f"event: {ev}\ndata: {payload}\n\n"
                 except asyncio.TimeoutError:
-                    yield ": keepalive\n\n"
+                    yield ": ping\n\n"
         finally:
             job_manager.unsubscribe(loop, q)
 

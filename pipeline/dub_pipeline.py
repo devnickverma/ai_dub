@@ -451,12 +451,15 @@ def run_pipeline(
     test_seconds: float = 0.0,
     extract_only: bool = False,
     resume_from_script: str = "",
+    script_source: str = "auto",
     output_dir: str = DEFAULT_OUTPUT_DIR,
     work_base: str = DEFAULT_WORK_BASE,
     drive_ai_dir: str = DEFAULT_DRIVE_AI_DIR,
     progress_cb: Optional[ProgressCallback] = None,
 ) -> dict[str, Any]:
     """Execute the full or partial AI dubbing pipeline and return result metadata."""
+    if script_source not in ("auto", "ocr", "audio"):
+        raise ValueError(f"Invalid script_source '{script_source}'; expected 'auto', 'ocr', or 'audio'.")
     # Locate input video
     if resume_from_script:
         if not os.path.exists(resume_from_script):
@@ -567,45 +570,52 @@ def run_pipeline(
         # Stage 3/6: Auto-Detect Burned-In Subtitles (OCR) vs. Whisper Audio
         # ------------------------------------------------------------------
         emit_progress(3, "OCR / Script", 0, 100, detail="Detecting script source...", callback=progress_cb)
-        log("3/6: Auto-detecting script source (Burned-In Subtitles vs. Raw Audio)...")
+        log(f"3/6: Resolving script source (mode={script_source})...")
         ocr_cache_path = os.path.join(
             work_dir,
             f"ocr_subs_{int(test_seconds)}s.json" if test_seconds > 0 else "ocr_subs_full.json",
         )
         used_ocr_subs = False
+        utterances_data: list[dict[str, Any]] = []
 
-        if os.path.exists(ocr_cache_path):
-            with open(ocr_cache_path, "r", encoding="utf-8") as f:
-                cached_ocr = json.load(f)
-            if cached_ocr:
-                used_ocr_subs = True
-                utterances_data = cached_ocr
-                log(f" -> Loaded {len(utterances_data)} cached burned-in subtitle lines.")
+        if script_source in ("auto", "ocr"):
+            if os.path.exists(ocr_cache_path):
+                with open(ocr_cache_path, "r", encoding="utf-8") as f:
+                    cached_ocr = json.load(f)
+                if cached_ocr:
+                    used_ocr_subs = True
+                    utterances_data = cached_ocr
+                    log(f" -> Loaded {len(utterances_data)} cached burned-in subtitle lines.")
+            else:
+                ocr_events = extract_burned_in_subtitles(
+                    resolved_video,
+                    max_sec=test_seconds,
+                    sample_fps=1.2,
+                    progress_cb=progress_cb,
+                )
+                if ocr_events:
+                    used_ocr_subs = True
+                    utterances_data = [
+                        {
+                            "speaker": assign_speaker(e["start"], e["end"], dg_utterances),
+                            "start": round(e["start"], 2),
+                            "end": round(e["end"], 2),
+                            "transcript": e["text"],
+                            "english_text": e["text"],
+                        }
+                        for e in ocr_events
+                    ]
+                    with open(ocr_cache_path, "w", encoding="utf-8") as f:
+                        json.dump(utterances_data, f, indent=2, ensure_ascii=False)
+                    log(f" -> Extracted {len(utterances_data)} burned-in English subtitle lines.")
+
+            if script_source == "ocr" and not used_ocr_subs:
+                raise RuntimeError("No burned-in English subtitles detected while --script-source ocr was selected.")
         else:
-            ocr_events = extract_burned_in_subtitles(
-                resolved_video,
-                max_sec=test_seconds,
-                sample_fps=1.2,
-                progress_cb=progress_cb,
-            )
-            if ocr_events:
-                used_ocr_subs = True
-                utterances_data = [
-                    {
-                        "speaker": assign_speaker(e["start"], e["end"], dg_utterances),
-                        "start": round(e["start"], 2),
-                        "end": round(e["end"], 2),
-                        "transcript": e["text"],
-                        "english_text": e["text"],
-                    }
-                    for e in ocr_events
-                ]
-                with open(ocr_cache_path, "w", encoding="utf-8") as f:
-                    json.dump(utterances_data, f, indent=2, ensure_ascii=False)
-                log(f" -> Extracted {len(utterances_data)} burned-in English subtitle lines.")
+            log(" -> Skipping burned-in subtitle OCR (--script-source audio selected).")
 
         if not used_ocr_subs:
-            log(" -> No burned-in subtitles found. Falling back to Whisper (turbo) audio transcription...")
+            log(" -> Using Whisper (turbo) audio transcription...")
             whisper_cache_path = os.path.join(work_dir, "whisper_utts_cache.json")
             if os.path.exists(whisper_cache_path):
                 with open(whisper_cache_path, "r", encoding="utf-8") as f:
@@ -1135,16 +1145,26 @@ def build_arg_parser() -> argparse.ArgumentParser:
         default="",
         help="Path to an edited script JSON to run Stages 5-6",
     )
+    parser.add_argument(
+        "--script-source",
+        type=str,
+        choices=["auto", "ocr", "audio"],
+        default="auto",
+        help="Script extraction source: auto (default), ocr (burned-in subs), or audio (Whisper)",
+    )
     return parser
 
 
 def main() -> None:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
     args = build_arg_parser().parse_args()
     run_pipeline(
         input_video=args.input_video,
         test_seconds=args.test_seconds,
         extract_only=args.extract_only,
         resume_from_script=args.resume_from_script,
+        script_source=args.script_source,
     )
 
 

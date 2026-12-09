@@ -27,16 +27,32 @@
 </head>
 <body class="bg-zinc-950 text-zinc-100 antialiased h-screen flex flex-col overflow-hidden select-none">
 
+  <!-- Inline Toast Notification (replaces browser alert()) -->
+  <div id="toast-banner" class="hidden fixed top-16 right-4 z-50 max-w-md px-3.5 py-2.5 rounded-md border text-xs font-medium shadow-lg transition-all"></div>
+
   <!-- Top Control Bar -->
-  <header class="h-14 border-b border-zinc-800 bg-zinc-900/80 px-4 flex items-center justify-between shrink-0">
+  <header class="h-14 border-b border-zinc-800 bg-zinc-900/80 px-4 flex items-center justify-between gap-3 shrink-0">
     <div class="flex items-center gap-3 min-w-0">
-      <div class="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" id="sse-dot" title="SSE Connected"></div>
+      <div class="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" id="sse-dot" title="SSE Status"></div>
       <span class="font-semibold tracking-tight text-sm text-zinc-100 whitespace-nowrap">AI DUBBING STUDIO</span>
       <span class="text-zinc-700">|</span>
-      <span id="selected-video-label" class="text-xs font-mono text-zinc-400 truncate max-w-xs">No video selected</span>
+      <span id="selected-video-label" class="text-xs font-mono text-zinc-300 truncate max-w-md">No video selected</span>
     </div>
 
-    <div class="flex items-center gap-2.5">
+    <div class="flex items-center gap-2 shrink-0">
+      <!-- Script Source 3-Way Toggle -->
+      <div class="inline-flex rounded-md bg-zinc-950 border border-zinc-800 p-0.5 text-xs" title="Script extraction source">
+        <button id="src-auto" onclick="setScriptSource('auto')" class="px-2 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition">
+          Auto
+        </button>
+        <button id="src-ocr" onclick="setScriptSource('ocr')" class="px-2 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">
+          OCR (Subtitles)
+        </button>
+        <button id="src-audio" onclick="setScriptSource('audio')" class="px-2 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">
+          Audio (Speech)
+        </button>
+      </div>
+
       <!-- Mode Selector -->
       <div class="inline-flex rounded-md bg-zinc-950 border border-zinc-800 p-0.5 text-xs">
         <button id="mode-preview" onclick="setMode('preview_60s')" class="px-2.5 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition">
@@ -58,7 +74,7 @@
       </button>
 
       <button id="btn-cancel" onclick="cancelJob()" disabled
-        class="px-3 py-1.5 rounded-md text-xs font-medium border border-red-900/60 bg-red-950/40 hover:bg-red-900/50 text-red-300 disabled:opacity-30 disabled:pointer-events-none transition">
+        class="px-3 py-1.5 rounded-md text-xs font-medium bg-red-600 hover:bg-red-500 text-white disabled:bg-zinc-900 disabled:text-zinc-600 disabled:border disabled:border-zinc-800 disabled:pointer-events-none transition">
         Cancel Job
       </button>
     </div>
@@ -89,18 +105,18 @@
 
       <!-- 6-Stage Pipeline Stepper + Progress -->
       <section class="border-b border-zinc-800 bg-zinc-900/30 px-5 py-3 shrink-0">
-        <div class="flex items-center justify-between mb-2.5">
-          <div class="flex items-center gap-3">
-            <span id="job-status-badge" class="px-2 py-0.5 rounded text-[11px] font-mono uppercase bg-zinc-800 text-zinc-400 border border-zinc-700">
+        <div class="flex items-center justify-between mb-2.5 gap-3">
+          <div class="flex items-center gap-3 min-w-0">
+            <span id="job-status-badge" class="px-2 py-0.5 rounded text-[11px] font-mono uppercase bg-zinc-800 text-zinc-400 border border-zinc-700 shrink-0">
               IDLE
             </span>
-            <span id="job-detail" class="text-xs text-zinc-300 truncate max-w-xl">Select a video from the Drive library to begin.</span>
+            <span id="job-detail" class="text-xs text-zinc-300 truncate">Select a video from the Drive library to begin.</span>
           </div>
-          <div class="flex items-center gap-4 text-xs font-mono text-zinc-400">
+          <div class="flex items-center gap-4 text-xs font-mono text-zinc-400 shrink-0">
             <span id="job-counter" class="hidden">[0/0]</span>
             <span id="job-percent">0%</span>
             <span id="job-timer">00:00</span>
-            <button onclick="toggleLogDrawer()" class="text-zinc-400 hover:text-zinc-100 underline underline-offset-2">
+            <button onclick="toggleLogDrawer()" id="btn-toggle-logs" class="text-zinc-300 hover:text-zinc-100 underline underline-offset-2">
               Logs
             </button>
           </div>
@@ -145,7 +161,7 @@
             <span>LIVE PIPELINE STDOUT</span>
             <button onclick="clearLogs()" class="hover:text-zinc-200">Clear</button>
           </div>
-          <pre id="log-output" class="h-40 overflow-y-auto p-3 text-[11px] font-mono text-zinc-300 leading-relaxed whitespace-pre-wrap select-text"></pre>
+          <pre id="log-output" class="h-44 overflow-y-auto p-3 text-[11px] font-mono text-zinc-300 leading-relaxed whitespace-pre-wrap select-text"></pre>
         </div>
       </section>
 
@@ -173,7 +189,7 @@
             Showing: DUBBED
           </button>
           <a id="btn-download" href="#" download
-            class="hidden px-2.5 py-1 rounded text-[11px] font-medium bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-100 transition">
+            class="hidden px-2.5 py-1 rounded text-[11px] font-medium bg-emerald-700 hover:bg-emerald-600 border border-emerald-600 text-white transition">
             Download Dubbed MP4
           </a>
         </div>
@@ -264,20 +280,44 @@
       videos: [],
       selectedVideo: null,
       mode: 'preview_60s',
+      scriptSource: 'auto',
       layout: 'side',
       abTarget: 'dubbed',
       activeTab: 'player',
       jobStatus: 'idle',
       elapsedBase: 0,
       timerHandle: null,
+      pollHandle: null,
+      lastLogId: -1,
+      seenLogIds: new Set(),
       scriptDoc: null,
+      toastTimer: null,
     };
 
     // -----------------------------------------------------------------------
-    // Initialization & SSE
+    // Toast Notifications (zero alert() popups)
+    // -----------------------------------------------------------------------
+    function showToast(message, type = 'info') {
+      const el = document.getElementById('toast-banner');
+      const styles = {
+        info: 'bg-zinc-900 border-zinc-700 text-zinc-200',
+        success: 'bg-emerald-950/90 border-emerald-700 text-emerald-200',
+        warn: 'bg-amber-950/90 border-amber-700 text-amber-200',
+        error: 'bg-red-950/90 border-red-700 text-red-200',
+      };
+      el.className = `fixed top-16 right-4 z-50 max-w-md px-3.5 py-2.5 rounded-md border text-xs font-medium shadow-lg transition-all ${styles[type] || styles.info}`;
+      el.textContent = message;
+      el.classList.remove('hidden');
+      if (state.toastTimer) clearTimeout(state.toastTimer);
+      state.toastTimer = setTimeout(() => el.classList.add('hidden'), 4500);
+    }
+
+    // -----------------------------------------------------------------------
+    // Initialization, SSE & 1.5s Polling Fallback
     // -----------------------------------------------------------------------
     window.addEventListener('DOMContentLoaded', () => {
       loadVideos();
+      pollJobStatus();
       connectSSE();
       setupVideoSync();
     });
@@ -305,13 +345,42 @@
       });
 
       es.addEventListener('log', (e) => {
-        const { line } = JSON.parse(e.data);
-        appendLog(line);
+        const entry = JSON.parse(e.data);
+        if (typeof entry === 'string') {
+          appendRawLog(entry);
+        } else {
+          appendLogEntry(entry);
+        }
       });
     }
 
+    function startPolling() {
+      if (state.pollHandle) return;
+      state.pollHandle = setInterval(() => {
+        pollJobStatus();
+      }, 1500);
+    }
+
+    function stopPolling() {
+      if (state.pollHandle) {
+        clearInterval(state.pollHandle);
+        state.pollHandle = null;
+      }
+    }
+
+    async function pollJobStatus() {
+      try {
+        const res = await fetch(`/api/jobs/status?since=${state.lastLogId}`);
+        if (!res.ok) return;
+        const snap = await res.json();
+        applyJobSnapshot(snap);
+      } catch (_) {}
+    }
+
     function applyJobSnapshot(snap) {
+      const prevStatus = state.jobStatus;
       state.jobStatus = snap.status;
+
       const badge = document.getElementById('job-status-badge');
       badge.textContent = snap.status.toUpperCase();
 
@@ -322,17 +391,25 @@
         failed: 'bg-red-950/60 text-red-300 border-red-800',
         cancelled: 'bg-amber-950/60 text-amber-300 border-amber-800',
       };
-      badge.className = `px-2 py-0.5 rounded text-[11px] font-mono uppercase border ${badgeStyles[snap.status] || badgeStyles.idle}`;
+      badge.className = `px-2 py-0.5 rounded text-[11px] font-mono uppercase border shrink-0 ${badgeStyles[snap.status] || badgeStyles.idle}`;
 
       const isRunning = snap.status === 'running';
-      document.getElementById('btn-cancel').disabled = !isRunning;
-      document.getElementById('btn-run').disabled = isRunning || !state.selectedVideo;
-      document.getElementById('btn-extract').disabled = isRunning || !state.selectedVideo;
+      updateActionButtons(isRunning);
+
+      if (isRunning) {
+        startPolling();
+      } else {
+        stopPolling();
+      }
 
       if (snap.progress) applyProgress(snap.progress);
+      updateTopStatusBar(snap);
 
-      if (snap.logs && snap.logs.length > 0 && document.getElementById('log-output').textContent === '') {
-        document.getElementById('log-output').textContent = snap.logs.join('\n') + '\n';
+      if (Array.isArray(snap.logs)) {
+        snap.logs.forEach((entry) => {
+          if (typeof entry === 'string') appendRawLog(entry);
+          else appendLogEntry(entry);
+        });
       }
 
       // Timer management
@@ -349,14 +426,58 @@
         }, 500);
       }
 
-      // Refresh library & script when job completes
-      if (snap.status === 'completed') {
-        loadVideos().then(() => {
-          if (state.selectedVideo) {
-            const refreshed = state.videos.find(v => v.full_path === state.selectedVideo.full_path);
-            if (refreshed) selectVideo(refreshed, true);
+      // Auto-load generated video & script on completion
+      if (snap.status === 'completed' && prevStatus !== 'completed') {
+        showToast('Dubbing complete! Loading output video and script...', 'success');
+        handleJobCompleted(snap);
+      } else if (snap.status === 'failed' && prevStatus === 'running') {
+        showToast('Pipeline failed. Check Live Pipeline Stdout logs for details.', 'error');
+      }
+    }
+
+    function updateActionButtons(isRunning) {
+      const btnCancel = document.getElementById('btn-cancel');
+      const btnRun = document.getElementById('btn-run');
+      const btnExtract = document.getElementById('btn-extract');
+
+      btnCancel.disabled = !isRunning;
+      btnRun.disabled = isRunning || !state.selectedVideo;
+      btnExtract.disabled = isRunning || !state.selectedVideo;
+      btnRun.textContent = isRunning ? 'Running...' : 'Run Full Pipeline';
+    }
+
+    function updateTopStatusBar(snap) {
+      const label = document.getElementById('selected-video-label');
+      if (state.jobStatus === 'running') {
+        const fname = snap?.video_path ? snap.video_path.split(/[\\/]/).pop() : (state.selectedVideo?.filename || 'video');
+        const st = snap?.stage || snap?.progress?.stage || 1;
+        const stLabel = snap?.stage_label || snap?.progress?.label || 'Running';
+        const detail = snap?.detail || snap?.progress?.detail || '';
+        label.textContent = `Running: ${fname} — Stage ${st}/6: ${stLabel}${detail ? ` (${detail})` : ''}`;
+      } else if (state.selectedVideo) {
+        const modeText = state.mode === 'preview_60s' ? '60s Preview' : 'Full Video';
+        label.textContent = `Selected: ${state.selectedVideo.filename} — Ready (${modeText}, ${state.scriptSource})`;
+      } else {
+        label.textContent = 'No video selected';
+      }
+    }
+
+    async function handleJobCompleted(snap) {
+      await Promise.all([loadVideos(), fetch('/api/outputs').catch(() => null)]);
+      const targetStem = snap.video_stem || state.selectedVideo?.video_stem;
+      if (targetStem) {
+        const matched = state.videos.find(v => v.video_stem === targetStem || v.full_path === snap.video_path);
+        if (matched) {
+          if (snap.output_video_path) {
+            if (snap.mode === 'preview_60s') matched.preview_dub_path = snap.output_video_path;
+            else matched.full_dub_path = snap.output_video_path;
+            matched.dubbed_exists = true;
           }
-        });
+          selectVideo(matched, false, true);
+        } else if (snap.output_video_path) {
+          loadDubbedVideoSrc(snap.output_video_path, true);
+          loadScript(targetStem);
+        }
       }
     }
 
@@ -375,7 +496,12 @@
         counter.classList.add('hidden');
       }
 
-      // Update 6-stage stepper
+      if (state.jobStatus === 'running') {
+        const fname = state.selectedVideo?.filename || 'video';
+        document.getElementById('selected-video-label').textContent =
+          `Running: ${fname} — Stage ${prog.stage || 1}/6: ${prog.label || 'Working'}${prog.detail ? ` (${prog.detail})` : ''}`;
+      }
+
       const curStage = prog.stage || 0;
       document.querySelectorAll('#stepper .step-item').forEach((el) => {
         const s = parseInt(el.dataset.stage, 10);
@@ -395,7 +521,15 @@
       document.getElementById('job-timer').textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
     }
 
-    function appendLog(line) {
+    function appendLogEntry(entry) {
+      if (!entry || typeof entry.id !== 'number') return;
+      if (state.seenLogIds.has(entry.id)) return;
+      state.seenLogIds.add(entry.id);
+      if (entry.id > state.lastLogId) state.lastLogId = entry.id;
+      appendRawLog(entry.line);
+    }
+
+    function appendRawLog(line) {
       const pre = document.getElementById('log-output');
       pre.textContent += line + '\n';
       pre.scrollTop = pre.scrollHeight;
@@ -438,20 +572,25 @@
         const isSelected = state.selectedVideo && state.selectedVideo.full_path === v.full_path;
         const btn = document.createElement('button');
         btn.onclick = () => selectVideo(v);
-        btn.className = `w-full text-left px-2.5 py-2 rounded-md border transition ${
-          isSelected
-            ? 'bg-zinc-800/90 border-zinc-600 text-zinc-100'
-            : 'bg-transparent border-transparent hover:bg-zinc-900 text-zinc-300'
-        }`;
+        btn.className = isSelected
+          ? 'w-full text-left px-2.5 py-2 rounded-md border border-emerald-700/60 border-l-4 border-l-emerald-500 bg-emerald-950/25 text-zinc-100 transition'
+          : 'w-full text-left px-2.5 py-2 rounded-md border border-transparent hover:bg-zinc-900 text-zinc-300 transition';
 
-        const badge = v.dubbed_exists
+        const selectedPill = isSelected
+          ? `<span class="px-1.5 py-0.5 rounded text-[9px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">SELECTED</span>`
+          : '';
+
+        const statusBadge = v.dubbed_exists
           ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-emerald-950/70 text-emerald-400 border border-emerald-800/70">Dubbed</span>`
           : `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400 border border-zinc-700">Ready</span>`;
 
         btn.innerHTML = `
-          <div class="flex items-center justify-between gap-2">
+          <div class="flex items-center justify-between gap-1.5">
             <span class="text-xs font-medium truncate">${escapeHtml(v.filename)}</span>
-            ${badge}
+            <div class="flex items-center gap-1 shrink-0">
+              ${selectedPill}
+              ${statusBadge}
+            </div>
           </div>
           <div class="flex items-center justify-between mt-1 text-[11px] font-mono text-zinc-500">
             <span class="truncate">${escapeHtml(v.relative_path)}</span>
@@ -462,37 +601,17 @@
       });
     }
 
-    function selectVideo(v, preservePlayback = false) {
-      state.selectedVideo = v;
-      renderVideoList();
-      document.getElementById('selected-video-label').textContent = v.relative_path;
-
-      const isRunning = state.jobStatus === 'running';
-      document.getElementById('btn-run').disabled = isRunning;
-      document.getElementById('btn-extract').disabled = isRunning;
-
-      // Setup video players
-      document.getElementById('player-empty').classList.add('hidden');
-      document.getElementById('player-stage').classList.remove('hidden');
-
-      const origVid = document.getElementById('vid-original');
+    function loadDubbedVideoSrc(dubPath, cacheBust = false) {
       const dubVid = document.getElementById('vid-dubbed');
       const dubPlaceholder = document.getElementById('dubbed-placeholder');
       const dlBtn = document.getElementById('btn-download');
 
-      if (!preservePlayback) {
-        origVid.src = `/api/media/original?path=${encodeURIComponent(v.full_path)}`;
-      }
-
-      const targetDubPath = state.mode === 'preview_60s'
-        ? (v.preview_dub_path || v.full_dub_path)
-        : (v.full_dub_path || v.preview_dub_path);
-
-      if (targetDubPath) {
-        dubVid.src = `/api/media/dubbed?path=${encodeURIComponent(targetDubPath)}`;
+      if (dubPath) {
+        const ts = cacheBust ? `&t=${Date.now()}` : '';
+        dubVid.src = `/api/media/dubbed?path=${encodeURIComponent(dubPath)}${ts}`;
         dubVid.classList.remove('hidden');
         dubPlaceholder.classList.add('hidden');
-        dlBtn.href = `/api/media/dubbed?path=${encodeURIComponent(targetDubPath)}&download=1`;
+        dlBtn.href = `/api/media/dubbed?path=${encodeURIComponent(dubPath)}&download=1`;
         dlBtn.classList.remove('hidden');
       } else {
         dubVid.removeAttribute('src');
@@ -501,7 +620,27 @@
         dubPlaceholder.classList.remove('hidden');
         dlBtn.classList.add('hidden');
       }
+    }
 
+    function selectVideo(v, preservePlayback = false, cacheBustDub = false) {
+      state.selectedVideo = v;
+      renderVideoList();
+      updateActionButtons(state.jobStatus === 'running');
+      updateTopStatusBar(null);
+
+      document.getElementById('player-empty').classList.add('hidden');
+      document.getElementById('player-stage').classList.remove('hidden');
+
+      const origVid = document.getElementById('vid-original');
+      if (!preservePlayback) {
+        origVid.src = `/api/media/original?path=${encodeURIComponent(v.full_path)}`;
+      }
+
+      const targetDubPath = state.mode === 'preview_60s'
+        ? (v.preview_dub_path || v.full_dub_path)
+        : (v.full_dub_path || v.preview_dub_path);
+
+      loadDubbedVideoSrc(targetDubPath, cacheBustDub);
       loadScript(v.video_stem);
     }
 
@@ -517,14 +656,38 @@
         ? 'px-2.5 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition'
         : 'px-2.5 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition';
 
+      updateTopStatusBar(null);
       if (state.selectedVideo) {
         selectVideo(state.selectedVideo, true);
       }
     }
 
+    function setScriptSource(src) {
+      state.scriptSource = src;
+      ['auto', 'ocr', 'audio'].forEach((k) => {
+        document.getElementById(`src-${k}`).className = k === src
+          ? 'px-2 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition'
+          : 'px-2 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition';
+      });
+      updateTopStatusBar(null);
+    }
+
     async function startJob(extractOnly, resumeFromScript) {
       if (!state.selectedVideo) return;
+
+      // Optimistic lock & open live log drawer
       clearLogs();
+      state.lastLogId = -1;
+      state.seenLogIds.clear();
+      state.jobStatus = 'running';
+      updateActionButtons(true);
+      document.getElementById('log-drawer').classList.remove('hidden');
+      document.getElementById('job-status-badge').textContent = 'RUNNING';
+      document.getElementById('job-status-badge').className = 'px-2 py-0.5 rounded text-[11px] font-mono uppercase border shrink-0 bg-emerald-950/60 text-emerald-300 border-emerald-800';
+      document.getElementById('job-detail').textContent = `Starting ${extractOnly ? 'script extraction' : 'dubbing pipeline'}...`;
+      updateTopStatusBar({ stage: 1, stage_label: 'Starting', detail: `${state.mode}, ${state.scriptSource}`, video_path: state.selectedVideo.full_path });
+      startPolling();
+
       try {
         const res = await fetch('/api/jobs/start', {
           method: 'POST',
@@ -532,21 +695,45 @@
           body: JSON.stringify({
             video_path: state.selectedVideo.full_path,
             mode: state.mode,
+            script_source: state.scriptSource,
             extract_only: extractOnly,
             resume_from_script: resumeFromScript,
           }),
         });
-        if (!res.ok) {
-          const err = await res.json();
-          alert(err.detail || 'Failed to start job');
+        if (res.status === 409) {
+          showToast('A job is already running — synced UI to active job.', 'warn');
+          await pollJobStatus();
+          return;
         }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          state.jobStatus = 'idle';
+          updateActionButtons(false);
+          stopPolling();
+          showToast(err.detail || 'Failed to start job', 'error');
+          await pollJobStatus();
+          return;
+        }
+        const snap = await res.json();
+        applyJobSnapshot(snap);
       } catch (e) {
-        alert('Error starting job: ' + e);
+        state.jobStatus = 'idle';
+        updateActionButtons(false);
+        stopPolling();
+        showToast('Error starting job: ' + e, 'error');
       }
     }
 
     async function cancelJob() {
-      await fetch('/api/jobs/cancel', { method: 'POST' });
+      try {
+        const res = await fetch('/api/jobs/cancel', { method: 'POST' });
+        if (res.ok) {
+          showToast('Job cancelled.', 'warn');
+          await pollJobStatus();
+        }
+      } catch (e) {
+        showToast('Failed to cancel job: ' + e, 'error');
+      }
     }
 
     // -----------------------------------------------------------------------
@@ -630,13 +817,13 @@
         body: JSON.stringify(state.scriptDoc),
       });
       if (!res.ok) {
-        alert('Failed to save script');
+        showToast('Failed to save script.', 'error');
         return;
       }
       if (andSynthesize) {
         await startJob(false, true);
       } else {
-        document.getElementById('job-detail').textContent = `Saved ${state.scriptDoc.lines.length} script lines for ${stem}.`;
+        showToast(`Saved ${state.scriptDoc.lines.length} script lines for ${stem}.`, 'success');
       }
     }
 
