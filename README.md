@@ -1,6 +1,6 @@
 # AI Video Dubbing Studio
 
-An interactive, GPU-accelerated AI video dubbing pipeline with a FastAPI + Tailwind CSS web studio UI, Google Drive media library integration, and a 5-cell Google Colab launcher exposed via Cloudflare Tunnel.
+An interactive, GPU-accelerated AI video dubbing pipeline with a FastAPI + Tailwind CSS web studio UI, Google Drive media library integration, and a 5-cell Google Colab launcher served via Colab's native `proxyPort(8000)`.
 
 ![Studio Dashboard](screenshots/studio-dashboard.png)
 
@@ -42,11 +42,11 @@ An interactive, GPU-accelerated AI video dubbing pipeline with a FastAPI + Tailw
    - `GEMINI_API_KEY`
 3. Upload source videos to **Google Drive → `MyDrive/AI/`**.
 4. Run the launcher cells in order:
-   - **Cell 1 — Environment Setup & Pre-Warm:** Installs `ffmpeg`, `ninja-build`, `cloudflared`, `uv`, clones `IndexTTS-2.5`, installs dependencies, downloads checkpoints, and pre-warms `IndexTTS2`, `RapidOCR`, `htdemucs`, and `Whisper turbo`.
-   - **Cell 2 — API Keys & Drive Check:** Loads Colab Secrets, mounts Google Drive, and lists detected videos.
-   - **Cell 3 — Pull Latest Code:** Clones or resets `/content/ai_dub` to the selected branch (`main` for stable releases, `dev` for latest updates).
-   - **Cell 4 — Launch Studio UI:** Starts `uvicorn web.server:app` on port `8000` and prints a public `https://*.trycloudflare.com` URL.
-   - **Cell 5 — Emergency Stop (Optional):** Terminates any running `dub_pipeline.py`, `uvicorn`, or `cloudflared` processes.
+   - **Cell 1 — Install Dependencies, Download Checkpoints & Pre-Warm Models:** Installs `ffmpeg`, `ninja-build`, `curl`, and `uv`, clones `IndexTTS-2.5`, installs dependencies, downloads checkpoints, and pre-warms `IndexTTS2`, `RapidOCR`, `htdemucs`, and `Whisper turbo`.
+   - **Cell 2 — Load API Keys & Mount Google Drive:** Loads Colab Secrets, mounts Google Drive, and lists detected videos.
+   - **Cell 3 — Clone or Update `ai_dub` Repository:** Clones or resets `/content/ai_dub` to the selected branch (`main` by default).
+   - **Cell 4 — Start Studio Server & Get Colab Proxy URL:** Starts `uvicorn web.server:app` on port `8000` and prints your direct Google Colab `proxyPort(8000)` URL.
+   - **Cell 5 — Stop All Background Processes:** Terminates any running `dub_pipeline.py` or `uvicorn` processes.
 
 ## Repository Structure
 
