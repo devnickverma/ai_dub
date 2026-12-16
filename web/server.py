@@ -48,10 +48,7 @@ LOCAL_OUTPUT_DIR = os.environ.get("AI_DUB_OUTPUT_DIR", "/content/output")
 WORK_BASE_DIR = os.environ.get("AI_DUB_WORK_DIR", "/content/work_temp")
 VENV_PYTHON = os.environ.get("AI_DUB_PYTHON", "/content/index-tts/.venv/bin/python")
 INDEX_TTS_DIR = "/content/index-tts"
-DRIVE_MODELS_DIR = os.path.join(DRIVE_AI_DIR, ".models")
 
-REQUIRED_DRIVE_GB = 12.4
-MIN_DRIVE_FREE_GB_FOR_UPLOAD = 20.0
 VIDEO_EXTS = (".mp4", ".mkv", ".mov", ".avi", ".webm")
 
 app = FastAPI(title="AI Video Dubbing Studio", version="2.0.0")
@@ -89,41 +86,31 @@ def _model_specs() -> list[dict[str, str]]:
             "model_key": "index-tts-2.5",
             "display_name": "IndexTTS-2.5 Checkpoints",
             "local_path": os.path.join(INDEX_TTS_DIR, "checkpoints"),
-            "drive_path": os.path.join(DRIVE_MODELS_DIR, "index-tts", "checkpoints"),
         },
         {
             "model_key": "huggingface-cache",
             "display_name": "HuggingFace Models (w2v-bert, MaskGCT)",
             "local_path": os.path.join(home, ".cache", "huggingface"),
-            "drive_path": os.path.join(DRIVE_MODELS_DIR, "huggingface"),
         },
         {
             "model_key": "whisper-cache",
             "display_name": "Whisper Turbo Weights",
             "local_path": os.path.join(home, ".cache", "whisper"),
-            "drive_path": os.path.join(DRIVE_MODELS_DIR, "whisper"),
         },
         {
             "model_key": "torch-cache",
             "display_name": "Demucs (htdemucs) & Torch Hub",
             "local_path": os.path.join(home, ".cache", "torch"),
-            "drive_path": os.path.join(DRIVE_MODELS_DIR, "torch"),
-        },
-        {
-            "model_key": "bigvgan-build",
-            "display_name": "BigVGAN CUDA Extension Build",
-            "local_path": os.path.join(home, ".cache", "torch_extensions"),
-            "drive_path": os.path.join(DRIVE_MODELS_DIR, "bigvgan_build"),
         },
     ]
 
 
 # ---------------------------------------------------------------------------
-# System & Drive Storage Manager
+# System & Local Model Provisioning Manager
 # ---------------------------------------------------------------------------
 
 class SystemManager:
-    """Manages 4-phase module provisioning, Drive storage checks, and model transfers."""
+    """Manages 4-phase local module provisioning and strict checkpoint verification."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -133,85 +120,32 @@ class SystemManager:
         self.setup_label: str = "Idle"
         self.setup_percent: int = 0
         self.setup_detail: str = ""
+        self.setup_started_at: Optional[float] = None
+        self.setup_finished_at: Optional[float] = None
         self.setup_logs: deque[dict[str, Any]] = deque(maxlen=400)
         self._next_setup_log_id: int = 1
-
-        self.transfer_state: str = "idle"  # idle | uploading | linking | clearing
-        self.transfer_percent: int = 0
-        self.transfer_detail: str = ""
-        self._drive_quota_cache: Optional[tuple[float, tuple[float, float, float, str]]] = None
 
     def modules_ready(self) -> bool:
         if os.environ.get("AI_DUB_FORCE_MODULES_READY") == "1":
             return True
-        ckpt_cfg = os.path.join(INDEX_TTS_DIR, "checkpoints", "config.yaml")
-        return os.path.isfile(VENV_PYTHON) and os.path.isfile(ckpt_cfg)
-
-    def drive_models_cached(self) -> bool:
-        ckpt_cfg = os.path.join(DRIVE_MODELS_DIR, "index-tts", "checkpoints", "config.yaml")
-        return os.path.isfile(ckpt_cfg)
-
-    @staticmethod
-    def _query_drive_quota() -> tuple[float, float, float, str]:
-        """Query Google Drive API storageQuota (limit - usage), falling back to shutil.disk_usage."""
-        try:
-            import google.auth
-            from googleapiclient.discovery import build
-
-            creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive.metadata.readonly"])
-            service = build("drive", "v3", credentials=creds, cache_discovery=False)
-            about = service.about().get(fields="storageQuota").execute()
-            quota = about.get("storageQuota", {})
-            if "limit" in quota and "usage" in quota:
-                limit_b = int(quota["limit"])
-                usage_b = int(quota["usage"])
-                free_b = max(0, limit_b - usage_b)
-                return (
-                    round(limit_b / (1024 ** 3), 2),
-                    round(usage_b / (1024 ** 3), 2),
-                    round(free_b / (1024 ** 3), 2),
-                    "drive_api",
-                )
-        except Exception:
-            pass
-
-        usage = shutil.disk_usage(DRIVE_AI_DIR)
-        return (
-            round(usage.total / (1024 ** 3), 2),
-            round(usage.used / (1024 ** 3), 2),
-            round(usage.free / (1024 ** 3), 2),
-            "fuse_fallback",
-        )
-
-    def get_drive_stats(self, force_refresh: bool = False) -> dict[str, Any]:
-        mounted = os.path.isdir(DRIVE_AI_DIR)
-        if not mounted:
-            return {
-                "drive_mounted": False,
-                "drive_total_gb": 0.0,
-                "drive_used_gb": 0.0,
-                "drive_free_gb": 0.0,
-                "drive_quota_source": "unmounted",
-                "required_gb": REQUIRED_DRIVE_GB,
-                "can_upload_to_drive": False,
-                "drive_models_cached": False,
-            }
-        now = time.time()
-        if not force_refresh and self._drive_quota_cache and (now - self._drive_quota_cache[0]) < 30.0:
-            total_gb, used_gb, free_gb, source = self._drive_quota_cache[1]
-        else:
-            total_gb, used_gb, free_gb, source = self._query_drive_quota()
-            self._drive_quota_cache = (now, (total_gb, used_gb, free_gb, source))
-        return {
-            "drive_mounted": True,
-            "drive_total_gb": total_gb,
-            "drive_used_gb": used_gb,
-            "drive_free_gb": free_gb,
-            "drive_quota_source": source,
-            "required_gb": REQUIRED_DRIVE_GB,
-            "can_upload_to_drive": free_gb >= MIN_DRIVE_FREE_GB_FOR_UPLOAD,
-            "drive_models_cached": self.drive_models_cached(),
-        }
+        if not os.path.isfile(VENV_PYTHON):
+            return False
+        ckpt_dir = os.path.join(INDEX_TTS_DIR, "checkpoints")
+        if not os.path.isfile(os.path.join(ckpt_dir, "config.yaml")):
+            return False
+        required_files = [
+            (os.path.join(ckpt_dir, "gpt.pth"), 1024 * 1024 * 1024),
+            (os.path.join(ckpt_dir, "s2mel.pth"), 100 * 1024 * 1024),
+            (os.path.join(ckpt_dir, "codec.pth"), 100 * 1024 * 1024),
+            (os.path.join(ckpt_dir, "qwen0.6bemo4-merge", "model.safetensors"), 500 * 1024 * 1024),
+        ]
+        for fpath, min_bytes in required_files:
+            try:
+                if not os.path.isfile(fpath) or os.path.getsize(fpath) <= min_bytes:
+                    return False
+            except OSError:
+                return False
+        return True
 
     def sync_model_registry(self) -> list[dict[str, Any]]:
         db = SessionLocal()
@@ -220,21 +154,9 @@ class SystemManager:
             items = []
             for spec in _model_specs():
                 local_p = spec["local_path"]
-                drive_p = spec["drive_path"]
-                in_drive = os.path.exists(drive_p)
                 in_local = os.path.exists(local_p)
-                if in_drive and (os.path.islink(local_p) or not in_local):
-                    loc = "drive"
-                    size_mb = _dir_size_mb(drive_p)
-                elif in_local:
-                    loc = "local"
-                    size_mb = _dir_size_mb(local_p)
-                elif in_drive:
-                    loc = "drive"
-                    size_mb = _dir_size_mb(drive_p)
-                else:
-                    loc = "missing"
-                    size_mb = 0.0
+                loc = "local" if in_local else "missing"
+                size_mb = _dir_size_mb(local_p) if in_local else 0.0
 
                 row = db.query(ModelRegistry).filter(ModelRegistry.model_key == spec["model_key"]).first()
                 if row is None:
@@ -243,7 +165,7 @@ class SystemManager:
                         display_name=spec["display_name"],
                         storage_location=loc,
                         local_path=local_p,
-                        drive_path=drive_p,
+                        drive_path="",
                         size_mb=size_mb,
                         verified_at=now if loc != "missing" else None,
                     )
@@ -252,7 +174,7 @@ class SystemManager:
                     row.display_name = spec["display_name"]
                     row.storage_location = loc
                     row.local_path = local_p
-                    row.drive_path = drive_p
+                    row.drive_path = ""
                     row.size_mb = size_mb
                     row.verified_at = now if loc != "missing" else None
                 items.append({
@@ -267,12 +189,16 @@ class SystemManager:
             db.close()
 
     def status_snapshot(self, since: int = -1) -> dict[str, Any]:
-        drive_stats = self.get_drive_stats()
         ready = self.modules_ready()
         models = self.sync_model_registry()
+        drive_mounted = os.path.isdir(DRIVE_AI_DIR)
         with self._lock:
             filtered_logs = [e for e in self.setup_logs if e["id"] > since]
             last_id = self.setup_logs[-1]["id"] if self.setup_logs else since
+            elapsed = 0.0
+            if self.setup_started_at is not None:
+                end_t = self.setup_finished_at if self.setup_finished_at is not None else time.time()
+                elapsed = round(max(0.0, end_t - self.setup_started_at), 1)
             return {
                 "modules_ready": ready,
                 "setup_state": self.setup_state,
@@ -281,13 +207,12 @@ class SystemManager:
                 "setup_label": self.setup_label,
                 "setup_percent": self.setup_percent,
                 "setup_detail": self.setup_detail,
+                "setup_elapsed_s": elapsed,
                 "setup_logs": filtered_logs,
                 "last_setup_log_id": last_id,
                 "models": models,
-                "transfer_state": self.transfer_state,
-                "transfer_percent": self.transfer_percent,
-                "transfer_detail": self.transfer_detail,
-                **drive_stats,
+                "drive_mounted": drive_mounted,
+                "drive_workspace_dir": DRIVE_AI_DIR,
             }
 
     def _append_setup_log(self, line: str) -> None:
@@ -318,7 +243,9 @@ class SystemManager:
             self.setup_phase = 1
             self.setup_label = "System Tools & uv"
             self.setup_percent = 2
-            self.setup_detail = "Starting 4-phase setup..."
+            self.setup_detail = "Starting 4-phase local setup..."
+            self.setup_started_at = time.time()
+            self.setup_finished_at = None
             self.setup_logs.clear()
 
         t = threading.Thread(target=self._setup_reader, args=(self.setup_proc,), daemon=True)
@@ -348,117 +275,15 @@ class SystemManager:
         finally:
             rc = proc.wait()
             with self._lock:
+                self.setup_finished_at = time.time()
                 if rc == 0:
                     self.setup_state = "completed"
                     self.setup_percent = 100
-                    self.setup_detail = "All AI models are ready."
+                    self.setup_detail = "All AI models are ready on local disk."
                 else:
                     self.setup_state = "failed"
                     self.setup_detail = f"Setup failed (exit code {rc})."
             self.sync_model_registry()
-
-    def start_upload_to_drive(self) -> dict[str, Any]:
-        if not self.modules_ready():
-            raise HTTPException(status_code=400, detail="Download essential modules before moving to Google Drive.")
-        stats = self.get_drive_stats(force_refresh=True)
-        if not stats["drive_mounted"]:
-            raise HTTPException(status_code=400, detail="Google Drive is not mounted.")
-        if not stats["can_upload_to_drive"]:
-            raise HTTPException(
-                status_code=400,
-                detail=f"Insufficient Google Drive space ({stats['drive_free_gb']} GB free; requires >= {MIN_DRIVE_FREE_GB_FOR_UPLOAD} GB).",
-            )
-        with self._lock:
-            if self.transfer_state != "idle":
-                raise HTTPException(status_code=409, detail="A Drive model transfer is already in progress.")
-            self.transfer_state = "uploading"
-            self.transfer_percent = 5
-            self.transfer_detail = "Preparing Drive model cache..."
-
-        t = threading.Thread(target=self._upload_worker, daemon=True)
-        t.start()
-        return self.status_snapshot()
-
-    def _upload_worker(self) -> None:
-        try:
-            os.makedirs(DRIVE_MODELS_DIR, exist_ok=True)
-            specs = _model_specs()
-            total = len(specs)
-            for idx, spec in enumerate(specs):
-                local_p = spec["local_path"]
-                drive_p = spec["drive_path"]
-                with self._lock:
-                    self.transfer_percent = int((idx / total) * 90) + 5
-                    self.transfer_detail = f"Copying {spec['display_name']} to Drive..."
-                if os.path.islink(local_p):
-                    continue
-                if os.path.exists(local_p):
-                    if os.path.exists(drive_p):
-                        shutil.rmtree(drive_p, ignore_errors=True)
-                    shutil.copytree(local_p, drive_p, symlinks=True)
-                    shutil.rmtree(local_p, ignore_errors=True)
-                    os.makedirs(os.path.dirname(local_p), exist_ok=True)
-                    os.symlink(drive_p, local_p)
-            self.sync_model_registry()
-            self._drive_quota_cache = None
-        finally:
-            with self._lock:
-                self.transfer_state = "idle"
-                self.transfer_percent = 100
-                self.transfer_detail = "Models cached on Google Drive."
-
-    def link_from_drive(self) -> dict[str, Any]:
-        if not self.drive_models_cached():
-            raise HTTPException(status_code=404, detail="No cached models found in Google Drive.")
-        with self._lock:
-            if self.setup_state == "running" and self.setup_proc is not None and self.setup_proc.poll() is None:
-                raise HTTPException(status_code=409, detail="Module setup is already running.")
-            if not SETUP_SCRIPT.is_file():
-                raise HTTPException(status_code=500, detail="setup_modules.py not found.")
-
-            env = os.environ.copy()
-            env["PYTHONUNBUFFERED"] = "1"
-            self.setup_proc = subprocess.Popen(
-                [sys.executable, "-u", str(SETUP_SCRIPT), "--link-from-drive"],
-                cwd=str(REPO_ROOT),
-                stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT,
-                text=True,
-                bufsize=1,
-                env=env,
-            )
-            self.setup_state = "running"
-            self.setup_phase = 1
-            self.setup_label = "Link Drive Models"
-            self.setup_percent = 5
-            self.setup_detail = "Preparing runtime & linking cached models from Drive..."
-            self.setup_logs.clear()
-
-        t = threading.Thread(target=self._setup_reader, args=(self.setup_proc,), daemon=True)
-        t.start()
-        return self.status_snapshot()
-
-    def clear_drive_models(self) -> dict[str, Any]:
-        with self._lock:
-            self.transfer_state = "clearing"
-            self.transfer_percent = 50
-            self.transfer_detail = "Removing Drive model cache..."
-        try:
-            for spec in _model_specs():
-                local_p = spec["local_path"]
-                if os.path.islink(local_p):
-                    os.unlink(local_p)
-            if os.path.exists(DRIVE_MODELS_DIR):
-                shutil.rmtree(DRIVE_MODELS_DIR, ignore_errors=True)
-            self.sync_model_registry()
-            self._drive_quota_cache = None
-        finally:
-            with self._lock:
-                self.transfer_state = "idle"
-                self.transfer_percent = 0
-                self.transfer_detail = "Drive model cache cleared."
-        return self.status_snapshot()
-
 
 system_manager = SystemManager()
 
@@ -1033,34 +858,18 @@ async def download_modules(current_user: User = Depends(get_current_user)) -> di
     return system_manager.start_download_modules()
 
 
-@app.post("/api/system/drive-models/upload")
-async def upload_models_to_drive(current_user: User = Depends(get_current_user)) -> dict[str, Any]:
-    return system_manager.start_upload_to_drive()
-
-
-@app.post("/api/system/drive-models/link")
-async def link_models_from_drive(current_user: User = Depends(get_current_user)) -> dict[str, Any]:
-    return system_manager.link_from_drive()
-
-
-@app.delete("/api/system/drive-models")
-async def delete_drive_models(current_user: User = Depends(get_current_user)) -> dict[str, Any]:
-    return system_manager.clear_drive_models()
-
-
 # ---------------------------------------------------------------------------
 # Protected Studio Media, Job & Script Routes
 # ---------------------------------------------------------------------------
 
 @app.get("/api/videos")
 async def list_videos(current_user: User = Depends(get_current_user)) -> dict[str, Any]:
-    """Scan /content/drive/MyDrive/AI (excluding /output and /.models) for source videos."""
+    """Scan /content/drive/MyDrive/AI (excluding /output) for source videos."""
     if not os.path.exists(DRIVE_AI_DIR):
         return {"drive_dir": DRIVE_AI_DIR, "exists": False, "videos": []}
 
     skip_prefixes = {
         os.path.normpath(os.path.join(DRIVE_AI_DIR, "output")),
-        os.path.normpath(os.path.join(DRIVE_AI_DIR, ".models")),
     }
     results = []
 

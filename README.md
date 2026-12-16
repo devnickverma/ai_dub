@@ -42,11 +42,10 @@ An interactive, GPU-accelerated AI video dubbing pipeline with a FastAPI + Tailw
    - `GEMINI_API_KEY`
 3. Upload source videos to **Google Drive → `MyDrive/AI/`**.
 4. Run the launcher cells in order:
-   - **Cell 1 — Install Dependencies, Download Checkpoints & Pre-Warm Models:** Installs `ffmpeg`, `ninja-build`, `curl`, and `uv`, clones `IndexTTS-2.5`, installs dependencies, downloads checkpoints, and pre-warms `IndexTTS2`, `RapidOCR`, `htdemucs`, and `Whisper turbo`.
-   - **Cell 2 — Load API Keys & Mount Google Drive:** Loads Colab Secrets, mounts Google Drive, and lists detected videos.
-   - **Cell 3 — Clone or Update `ai_dub` Repository:** Clones or resets `/content/ai_dub` to the selected branch (`main` by default).
-   - **Cell 4 — Start Studio Server & Get Colab Proxy URL:** Starts `uvicorn web.server:app` on port `8000` and prints your direct Google Colab `proxyPort(8000)` URL.
-   - **Cell 5 — Stop All Background Processes:** Terminates any running `dub_pipeline.py` or `uvicorn` processes.
+   - **Cell 1 — Environment Checklist & Workspace Setup:** Mounts Google Drive (used exclusively for `ai_dub.db`, input videos, and `output/` dubbed MP4s), loads Colab Secrets, clones/updates `/content/ai_dub`, installs `requirements-web.txt`, and prints the 3-item Startup Readiness Checklist.
+   - **Cell 2 — Launch Web Studio UI:** Starts `uvicorn web.server:app` on port `8000` and prints your direct Google Colab `proxyPort(8000)` URL.
+   - **Cell 3 — Stop / Reset Utility (Optional):** Terminates any running `dub_pipeline.py`, `setup_modules.py`, or `uvicorn` processes.
+5. Sign in (or click **Quick Demo Login**) and click **Download Essential Modules** inside the Studio UI to provision all AI models onto Colab's local GPU disk (`/content`).
 
 ## Repository Structure
 
@@ -54,17 +53,21 @@ An interactive, GPU-accelerated AI video dubbing pipeline with a FastAPI + Tailw
 ai_dub/
 ├── pipeline/
 │   ├── __init__.py
-│   └── dub_pipeline.py        # 6-stage dubbing engine (CLI + importable)
+│   ├── dub_pipeline.py        # 6-stage dubbing engine (CLI + importable)
+│   └── setup_modules.py       # 4-phase local GPU model & environment provisioner
 ├── web/
 │   ├── __init__.py
-│   ├── server.py              # FastAPI backend (Drive scan, job runner, SSE/polling, Range MP4)
+│   ├── auth.py                # bcrypt + HTTP-only JWT authentication
+│   ├── database.py            # SQLAlchemy + SQLite engine (Drive or local)
+│   ├── models.py              # ORM models (User, DubbingJob, ScriptEntry, ModelRegistry)
+│   ├── server.py              # FastAPI backend (auth, system status, job runner, SSE/polling, Range MP4)
 │   └── static/
-│       └── index.html         # Studio frontend (HTML + Tailwind CSS + Vanilla JS)
+│       └── index.html         # Landing page + state-driven Studio UI with multi-process terminal
 ├── screenshots/
 │   ├── studio-dashboard.png
 │   └── studio-pipeline-logs.png
-├── ai_dub_launcher.ipynb      # 5-cell Google Colab launcher (zero outputs)
-├── requirements-web.txt       # Web server dependencies
+├── ai_dub_launcher.ipynb      # 3-cell Google Colab launcher (zero outputs)
+├── requirements-web.txt       # Web + DB + Auth dependencies
 ├── README.md
 └── .gitignore
 ```

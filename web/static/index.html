@@ -58,7 +58,6 @@
           </p>
         </div>
 
-        <!-- 6-Stage Pipeline Architecture -->
         <div class="border border-zinc-800 rounded-lg bg-zinc-900/40 p-5 space-y-3">
           <div class="text-xs font-semibold uppercase tracking-wider text-zinc-400">6-Stage Open-Source Architecture</div>
           <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
@@ -95,25 +94,20 @@
           </div>
         </div>
 
-        <div class="border border-zinc-800/80 rounded-lg bg-zinc-900/20 px-4 py-3 text-xs text-zinc-400 flex items-center justify-between gap-4">
-          <span><strong class="text-zinc-200">User-Owned Storage:</strong> Videos, SQLite database (<code class="font-mono text-zinc-300">ai_dub.db</code>), and optional model cache live in your own Google Drive (<code class="font-mono text-zinc-300">MyDrive/AI</code>).</span>
+        <div class="border border-zinc-800/80 rounded-lg bg-zinc-900/20 px-4 py-3 text-xs text-zinc-400">
+          <strong class="text-zinc-200">Clean Workspace Separation:</strong> Heavy AI weights stay on local runtime disk (<code class="font-mono text-zinc-300">/content</code>) for maximum GPU speed, while your source videos, dubbed MP4s, and SQLite database (<code class="font-mono text-zinc-300">ai_dub.db</code>) persist in Google Drive (<code class="font-mono text-zinc-300">MyDrive/AI</code>).
         </div>
       </div>
 
       <!-- Right: Auth Card -->
       <div class="lg:col-span-5 border border-zinc-800 rounded-xl bg-zinc-900/60 p-6 space-y-5">
         <div class="flex rounded-lg bg-zinc-950 border border-zinc-800 p-1 text-xs">
-          <button id="auth-tab-login" onclick="switchAuthTab('login')" class="flex-1 py-1.5 rounded bg-zinc-800 text-zinc-100 font-medium transition">
-            Sign In
-          </button>
-          <button id="auth-tab-register" onclick="switchAuthTab('register')" class="flex-1 py-1.5 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">
-            Create Account
-          </button>
+          <button id="auth-tab-login" onclick="switchAuthTab('login')" class="flex-1 py-1.5 rounded bg-zinc-800 text-zinc-100 font-medium transition">Sign In</button>
+          <button id="auth-tab-register" onclick="switchAuthTab('register')" class="flex-1 py-1.5 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">Create Account</button>
         </div>
 
         <div id="auth-error" class="hidden px-3 py-2 rounded border border-red-800 bg-red-950/60 text-red-300 text-xs"></div>
 
-        <!-- Sign In Form -->
         <form id="form-login" onsubmit="handleLogin(event)" class="space-y-3.5">
           <div>
             <label class="block text-xs text-zinc-400 mb-1">Username or Email</label>
@@ -130,7 +124,6 @@
           </button>
         </form>
 
-        <!-- Create Account Form -->
         <form id="form-register" onsubmit="handleRegister(event)" class="hidden space-y-3.5">
           <div>
             <label class="block text-xs text-zinc-400 mb-1">Username</label>
@@ -180,14 +173,12 @@
       </div>
 
       <div class="flex items-center gap-2 shrink-0">
-        <!-- Script Source 3-Way Toggle -->
         <div class="inline-flex rounded-md bg-zinc-950 border border-zinc-800 p-0.5 text-xs" title="Script extraction source">
           <button id="src-auto" onclick="setScriptSource('auto')" class="px-2 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition">Auto</button>
           <button id="src-ocr" onclick="setScriptSource('ocr')" class="px-2 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">OCR (Subtitles)</button>
           <button id="src-audio" onclick="setScriptSource('audio')" class="px-2 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">Audio (Speech)</button>
         </div>
 
-        <!-- Mode Selector -->
         <div class="inline-flex rounded-md bg-zinc-950 border border-zinc-800 p-0.5 text-xs">
           <button id="mode-preview" onclick="setMode('preview_60s')" class="px-2.5 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition">60s Preview</button>
           <button id="mode-full" onclick="setMode('full')" class="px-2.5 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">Full Video</button>
@@ -218,27 +209,21 @@
       </div>
     </header>
 
-    <!-- Dynamic Environment & Google Drive Storage Bar -->
+    <!-- Dynamic Environment & Workspace Bar -->
     <div id="env-bar" class="border-b border-zinc-800 bg-zinc-900/50 px-5 py-2.5 shrink-0">
       <!-- State A: Modules NOT Ready -->
       <div id="env-locked" class="hidden flex flex-col gap-2">
         <div class="flex items-center justify-between gap-4 flex-wrap">
           <div class="flex items-center gap-2.5">
             <span class="px-2 py-0.5 rounded text-[10px] font-mono uppercase bg-amber-950/70 text-amber-300 border border-amber-800/70">SETUP REQUIRED</span>
-            <span id="setup-banner-text" class="text-xs text-zinc-200">
-              Essential AI models are not installed yet. Download or link models to unlock video dubbing.
+            <span class="text-xs text-zinc-200">
+              Essential AI models are not installed on local GPU disk yet. Download modules to unlock video dubbing.
             </span>
           </div>
-          <div class="flex items-center gap-2">
-            <button id="btn-link-drive" onclick="linkModelsFromDrive()" class="hidden px-3 py-1.5 rounded-md text-xs font-medium border border-emerald-700 bg-emerald-950/60 hover:bg-emerald-900/70 text-emerald-200 transition">
-              Link Cached Models from Drive
-            </button>
-            <button id="btn-download-modules" onclick="downloadModules()" class="px-3.5 py-1.5 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40 transition">
-              Download Essential Modules
-            </button>
-          </div>
+          <button id="btn-download-modules" onclick="downloadModules()" class="px-3.5 py-1.5 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40 transition">
+            Download Essential Modules
+          </button>
         </div>
-        <!-- 4-Phase Setup Progress -->
         <div id="setup-progress-wrap" class="hidden space-y-1.5 pt-1">
           <div class="flex items-center justify-between text-[11px] font-mono text-zinc-300">
             <span id="setup-phase-label">Phase 1/4 — Initializing...</span>
@@ -250,33 +235,17 @@
         </div>
       </div>
 
-      <!-- State B: Modules Ready -> Google Drive Storage & Persistence Panel -->
+      <!-- State B: Modules Ready -->
       <div id="env-ready" class="hidden flex items-center justify-between gap-4 flex-wrap">
         <div class="flex items-center gap-3 flex-wrap">
-          <span class="px-2 py-0.5 rounded text-[10px] font-mono uppercase bg-emerald-950/70 text-emerald-300 border border-emerald-800/70">MODELS READY</span>
-          <span class="text-xs text-zinc-400">Google Drive Storage:</span>
-          <span id="drive-space-label" class="text-xs font-mono text-zinc-200">Checking...</span>
-          <div class="w-28 h-1.5 bg-zinc-950 rounded-full overflow-hidden border border-zinc-800">
-            <div id="drive-usage-bar" class="h-full bg-zinc-400 transition-all" style="width: 0%"></div>
-          </div>
-          <span id="drive-transfer-label" class="hidden text-[11px] font-mono text-emerald-400"></span>
-        </div>
-        <div class="flex items-center gap-2">
-          <span id="drive-req-badge" class="hidden px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400 border border-zinc-700">
-            Requires &gt;= 20 GB free on Google Drive
+          <span class="px-2 py-0.5 rounded text-[10px] font-mono uppercase bg-emerald-950/70 text-emerald-300 border border-emerald-800/70">
+            MODULES READY (Local GPU Cache)
           </span>
-          <button id="btn-move-drive" onclick="uploadModelsToDrive()" disabled
-            class="hidden px-3 py-1 rounded text-xs font-medium border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 disabled:opacity-40 disabled:pointer-events-none transition">
-            Move Models to Google Drive (~12.4 GB)
-          </button>
-          <span id="badge-drive-cached" class="hidden px-2 py-0.5 rounded text-[10px] font-mono bg-emerald-950/70 text-emerald-300 border border-emerald-800/70">
-            Saved on Google Drive
+          <span id="drive-workspace-badge" class="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-950 text-zinc-300 border border-zinc-800">
+            Drive Connected: DB, Inputs &amp; Outputs
           </span>
-          <button id="btn-clear-drive" onclick="clearDriveModels()"
-            class="hidden px-2.5 py-1 rounded text-[11px] font-medium border border-red-900/60 bg-red-950/40 hover:bg-red-900/60 text-red-300 transition">
-            Remove Drive Cache
-          </button>
         </div>
+        <span class="text-[11px] font-mono text-zinc-500">All checkpoints verified on local runtime disk</span>
       </div>
     </div>
 
@@ -303,7 +272,7 @@
       <!-- Right Workspace -->
       <main class="flex-1 flex flex-col min-w-0 min-h-0 bg-zinc-950">
 
-        <!-- 6-Stage Pipeline Stepper + Progress -->
+        <!-- 6-Stage Pipeline Stepper + Persistent Multi-Process Terminal -->
         <section class="border-b border-zinc-800 bg-zinc-900/30 px-5 py-3 shrink-0">
           <div class="flex items-center justify-between mb-2.5 gap-3">
             <div class="flex items-center gap-3 min-w-0">
@@ -317,7 +286,7 @@
               <span id="job-percent">0%</span>
               <span id="job-timer">00:00</span>
               <button onclick="toggleLogDrawer()" id="btn-toggle-logs" class="text-zinc-300 hover:text-zinc-100 underline underline-offset-2">
-                Logs
+                Terminal
               </button>
             </div>
           </div>
@@ -373,16 +342,23 @@
             <div id="progress-bar" class="h-full bg-emerald-500 transition-all duration-300" style="width: 0%"></div>
           </div>
 
-          <!-- Collapsible Monospace Log Drawer -->
-          <div id="log-drawer" class="hidden mt-3 border border-zinc-800 rounded bg-zinc-950">
-            <div class="px-3 py-1.5 border-b border-zinc-800 flex items-center justify-between text-[11px] font-mono text-zinc-400">
-              <span>LIVE PIPELINE / SETUP STDOUT</span>
-              <div class="flex items-center gap-3">
-                <button id="btn-copy-logs" onclick="copyLogs()" class="hover:text-zinc-200 transition">Copy Logs</button>
-                <button onclick="clearLogs()" class="hover:text-zinc-200 transition">Clear</button>
+          <!-- Persistent Multi-Process Terminal Drawer -->
+          <div id="log-drawer" class="hidden mt-3 border border-zinc-800 rounded bg-zinc-950 overflow-hidden">
+            <!-- Live Command Status & Timer Bar Above Terminal -->
+            <div id="cmd-status-bar" class="px-3 py-2 border-b border-zinc-800 bg-zinc-900/80 flex items-center justify-between gap-3 text-[11px] font-mono">
+              <div class="flex items-center gap-2 min-w-0">
+                <span id="cmd-dot" class="w-2 h-2 rounded-full bg-zinc-600 shrink-0"></span>
+                <span id="cmd-status-text" class="text-zinc-400 truncate">IDLE — Waiting for command</span>
+              </div>
+              <div class="flex items-center gap-3 shrink-0">
+                <span id="cmd-timer" class="text-zinc-300">00:00</span>
+                <button id="btn-copy-logs" onclick="copyLogs()" class="text-zinc-300 hover:text-zinc-100 underline underline-offset-2 transition">Copy Logs</button>
               </div>
             </div>
-            <pre id="log-output" class="h-44 overflow-y-auto p-3 text-[11px] font-mono text-zinc-300 leading-relaxed whitespace-pre-wrap select-text"></pre>
+            <!-- Chronological Process Sessions Container -->
+            <div id="terminal-sessions" class="max-h-56 overflow-y-auto p-2 space-y-2">
+              <div class="text-[11px] font-mono text-zinc-600 px-2 py-3 text-center">No process sessions recorded yet.</div>
+            </div>
           </div>
         </section>
 
@@ -404,7 +380,6 @@
             </button>
           </div>
 
-          <!-- Player View Controls -->
           <div id="player-toolbar" class="flex items-center gap-2 py-1.5">
             <div class="inline-flex rounded bg-zinc-900 border border-zinc-800 p-0.5 text-[11px]">
               <button id="view-side" onclick="setPlayerLayout('side')" class="px-2 py-0.5 rounded bg-zinc-800 text-zinc-100">Side-by-Side</button>
@@ -522,12 +497,11 @@
       abTarget: 'dubbed',
       activeTab: 'player',
       jobStatus: 'idle',
-      currentStage: 0,
-      currentPercent: 0,
       elapsedBase: 0,
       timerHandle: null,
       pollHandle: null,
       setupPollHandle: null,
+      cmdTimerHandle: null,
       lastLogId: -1,
       seenLogIds: new Set(),
       lastSetupLogId: -1,
@@ -536,6 +510,10 @@
       scriptDoc: null,
       sseSource: null,
       toastTimer: null,
+      // Persistent multi-process terminal sessions
+      terminalSessions: [],
+      nextSessionNum: 1,
+      activeSessionKey: null,
     };
 
     // -----------------------------------------------------------------------
@@ -564,10 +542,7 @@
     async function checkAuth() {
       try {
         const res = await fetch('/api/auth/me');
-        if (!res.ok) {
-          showLanding();
-          return;
-        }
+        if (!res.ok) { showLanding(); return; }
         const data = await res.json();
         enterStudio(data.user);
       } catch (_) {
@@ -662,7 +637,145 @@
     }
 
     // -----------------------------------------------------------------------
-    // Dynamic System & Drive Storage State
+    // Persistent Multi-Process Terminal & Live Command Status Bar
+    // -----------------------------------------------------------------------
+    function ensureTerminalSession(key, title) {
+      let sess = state.terminalSessions.find(s => s.key === key);
+      if (!sess) {
+        state.terminalSessions.forEach(s => { s.expanded = false; });
+        sess = {
+          num: state.nextSessionNum++,
+          key,
+          title,
+          status: 'running',
+          startedAtStr: new Date().toLocaleTimeString(),
+          startedMs: Date.now(),
+          elapsedS: 0,
+          stageTimings: {},
+          expanded: true,
+          lines: [],
+        };
+        state.terminalSessions.push(sess);
+        state.activeSessionKey = key;
+        renderTerminalSessions();
+      }
+      return sess;
+    }
+
+    function appendLineToSession(key, line) {
+      let sess = state.terminalSessions.find(s => s.key === key);
+      if (!sess) {
+        sess = ensureTerminalSession(key, key.startsWith('setup') ? 'Module Setup (4 Phases)' : 'Dubbing Pipeline');
+      }
+      sess.lines.push(line);
+      const pre = document.getElementById(`term-pre-${sess.num}`);
+      if (pre) {
+        pre.textContent += line + '\n';
+        pre.scrollTop = pre.scrollHeight;
+      } else {
+        renderTerminalSessions();
+      }
+    }
+
+    function toggleSessionBlock(num) {
+      const sess = state.terminalSessions.find(s => s.num === num);
+      if (!sess) return;
+      sess.expanded = !sess.expanded;
+      renderTerminalSessions();
+    }
+
+    function renderTerminalSessions() {
+      const container = document.getElementById('terminal-sessions');
+      if (state.terminalSessions.length === 0) {
+        container.innerHTML = `<div class="text-[11px] font-mono text-zinc-600 px-2 py-3 text-center">No process sessions recorded yet.</div>`;
+        return;
+      }
+      container.innerHTML = '';
+      state.terminalSessions.forEach((sess) => {
+        const wrap = document.createElement('div');
+        wrap.className = 'border border-zinc-800 rounded bg-zinc-900/40 overflow-hidden';
+
+        const statusColors = {
+          running: 'bg-emerald-950/70 text-emerald-300 border-emerald-800',
+          completed: 'bg-emerald-950/60 text-emerald-400 border-emerald-800/70',
+          failed: 'bg-red-950/70 text-red-300 border-red-800',
+          cancelled: 'bg-amber-950/70 text-amber-300 border-amber-800',
+        };
+        const badgeCls = statusColors[sess.status] || 'bg-zinc-800 text-zinc-400 border-zinc-700';
+
+        const header = document.createElement('button');
+        header.type = 'button';
+        header.onclick = () => toggleSessionBlock(sess.num);
+        header.className = 'w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-[11px] font-mono bg-zinc-900/70 hover:bg-zinc-900 transition';
+        header.innerHTML = `
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="text-zinc-500">${sess.expanded ? '▼' : '▶'}</span>
+            <span class="text-zinc-200 font-semibold">#${sess.num} ${escapeHtml(sess.title)}</span>
+            <span class="px-1.5 py-0.2 rounded text-[9px] uppercase border ${badgeCls}">${escapeHtml(sess.status)}</span>
+          </div>
+          <div class="flex items-center gap-3 text-zinc-500 shrink-0">
+            <span>${escapeHtml(sess.startedAtStr)}</span>
+            <span>${formatDur(sess.elapsedS || 0)}</span>
+          </div>
+        `;
+        wrap.appendChild(header);
+
+        if (sess.expanded) {
+          const pre = document.createElement('pre');
+          pre.id = `term-pre-${sess.num}`;
+          pre.className = 'max-h-40 overflow-y-auto p-2.5 text-[11px] font-mono text-zinc-300 leading-relaxed whitespace-pre-wrap select-text bg-zinc-950';
+          pre.textContent = sess.lines.length > 0 ? sess.lines.join('\n') + '\n' : '(waiting for output...)\n';
+          wrap.appendChild(pre);
+          requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; });
+        }
+        container.appendChild(wrap);
+      });
+    }
+
+    function updateCmdStatusBar(mode, text, elapsedSec, timings) {
+      const dot = document.getElementById('cmd-dot');
+      const statusText = document.getElementById('cmd-status-text');
+      const timerEl = document.getElementById('cmd-timer');
+
+      if (state.cmdTimerHandle) { clearInterval(state.cmdTimerHandle); state.cmdTimerHandle = null; }
+
+      if (mode === 'running') {
+        dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0';
+        statusText.className = 'text-emerald-300 truncate';
+        statusText.textContent = `COMMAND RUNNING: ${text}`;
+        const startMark = Date.now() - (elapsedSec || 0) * 1000;
+        const tick = () => { timerEl.textContent = formatDur((Date.now() - startMark) / 1000); };
+        tick();
+        state.cmdTimerHandle = setInterval(tick, 500);
+      } else if (mode === 'completed') {
+        dot.className = 'w-2 h-2 rounded-full bg-emerald-500 shrink-0';
+        statusText.className = 'text-emerald-400 truncate';
+        const phaseSummary = formatTimingSummary(timings);
+        statusText.textContent = `COMPLETED in ${formatDur(elapsedSec || 0)}${phaseSummary ? ` — ${phaseSummary}` : ''}`;
+        timerEl.textContent = formatDur(elapsedSec || 0);
+      } else if (mode === 'failed') {
+        dot.className = 'w-2 h-2 rounded-full bg-red-500 shrink-0';
+        statusText.className = 'text-red-400 truncate';
+        statusText.textContent = `FAILED at ${formatDur(elapsedSec || 0)} — ${text}`;
+        timerEl.textContent = formatDur(elapsedSec || 0);
+      } else {
+        dot.className = 'w-2 h-2 rounded-full bg-zinc-600 shrink-0';
+        statusText.className = 'text-zinc-400 truncate';
+        statusText.textContent = text || 'IDLE — Waiting for command';
+        timerEl.textContent = '00:00';
+      }
+    }
+
+    function formatTimingSummary(timings) {
+      if (!timings || typeof timings !== 'object') return '';
+      const parts = ['1', '2', '3', '4', '5', '6']
+        .filter(k => typeof timings[k] === 'number')
+        .map(k => `Stage ${k}: ${formatDur(timings[k])}`);
+      return parts.join(' | ');
+    }
+
+    // -----------------------------------------------------------------------
+    // Dynamic Local Environment & Drive Workspace State
     // -----------------------------------------------------------------------
     async function pollSystemStatus() {
       try {
@@ -698,9 +811,6 @@
         lockedEl.classList.remove('hidden');
         readyEl.classList.add('hidden');
 
-        const linkBtn = document.getElementById('btn-link-drive');
-        linkBtn.classList.toggle('hidden', !sys.drive_models_cached);
-
         const dlBtn = document.getElementById('btn-download-modules');
         const progWrap = document.getElementById('setup-progress-wrap');
         if (sys.setup_state === 'running') {
@@ -712,6 +822,13 @@
             `Phase ${sys.setup_phase}/${sys.setup_total_phases} — ${sys.setup_label}${sys.setup_detail ? ` (${sys.setup_detail})` : ''}`;
           document.getElementById('setup-percent-label').textContent = `${sys.setup_percent}%`;
           document.getElementById('setup-progress-bar').style.width = `${sys.setup_percent}%`;
+
+          const sess = ensureTerminalSession('setup_latest', 'Module Setup (4 Phases)');
+          sess.status = 'running';
+          sess.elapsedS = sys.setup_elapsed_s || 0;
+          if (state.jobStatus !== 'running') {
+            updateCmdStatusBar('running', `Module Setup — Phase ${sys.setup_phase}/4 (${sys.setup_label})`, sys.setup_elapsed_s || 0, null);
+          }
           startSetupPolling();
         } else {
           dlBtn.disabled = false;
@@ -719,70 +836,51 @@
           if (sys.setup_state === 'failed') {
             progWrap.classList.remove('hidden');
             document.getElementById('setup-phase-label').textContent = `Setup Failed — ${sys.setup_detail}`;
+            const sess = state.terminalSessions.find(s => s.key === 'setup_latest');
+            if (sess && sess.status === 'running') {
+              sess.status = 'failed';
+              sess.elapsedS = sys.setup_elapsed_s || 0;
+              renderTerminalSessions();
+              if (state.jobStatus !== 'running') updateCmdStatusBar('failed', sys.setup_detail, sess.elapsedS, null);
+            }
           } else {
             progWrap.classList.add('hidden');
           }
-          if (sys.transfer_state === 'idle') stopSetupPolling();
+          stopSetupPolling();
         }
       } else {
         lockedEl.classList.add('hidden');
         readyEl.classList.remove('hidden');
+        const driveBadge = document.getElementById('drive-workspace-badge');
+        driveBadge.textContent = sys.drive_mounted
+          ? 'Drive Connected: DB, Inputs & Outputs'
+          : 'Local Workspace Mode (Drive Not Mounted)';
 
-        const spaceLbl = document.getElementById('drive-space-label');
-        const usageBar = document.getElementById('drive-usage-bar');
-        if (sys.drive_mounted) {
-          spaceLbl.textContent = `Free: ${sys.drive_free_gb.toFixed(1)} GB / Total: ${sys.drive_total_gb.toFixed(1)} GB`;
-          const usedPct = sys.drive_total_gb > 0 ? Math.min(100, Math.round((sys.drive_used_gb / sys.drive_total_gb) * 100)) : 0;
-          usageBar.style.width = `${usedPct}%`;
-        } else {
-          spaceLbl.textContent = 'Drive Not Mounted (Local Mode)';
-          usageBar.style.width = '0%';
+        const sess = state.terminalSessions.find(s => s.key === 'setup_latest');
+        if (sess && sess.status === 'running') {
+          sess.status = 'completed';
+          sess.elapsedS = sys.setup_elapsed_s || 0;
+          renderTerminalSessions();
+          if (state.jobStatus !== 'running') updateCmdStatusBar('completed', 'Module Setup', sess.elapsedS, null);
         }
-
-        const btnMove = document.getElementById('btn-move-drive');
-        const reqBadge = document.getElementById('drive-req-badge');
-        const cachedBadge = document.getElementById('badge-drive-cached');
-        const btnClear = document.getElementById('btn-clear-drive');
-        const transferLbl = document.getElementById('drive-transfer-label');
-
-        if (sys.transfer_state !== 'idle') {
-          transferLbl.textContent = `${sys.transfer_detail} (${sys.transfer_percent}%)`;
-          transferLbl.classList.remove('hidden');
-          startSetupPolling();
-        } else {
-          transferLbl.classList.add('hidden');
-          stopSetupPolling();
-        }
-
-        if (sys.drive_models_cached) {
-          btnMove.classList.add('hidden');
-          reqBadge.classList.add('hidden');
-          cachedBadge.classList.remove('hidden');
-          btnClear.classList.remove('hidden');
-        } else {
-          cachedBadge.classList.add('hidden');
-          btnClear.classList.add('hidden');
-          btnMove.classList.remove('hidden');
-          btnMove.disabled = !sys.can_upload_to_drive || sys.transfer_state !== 'idle';
-          reqBadge.classList.toggle('hidden', sys.can_upload_to_drive);
-        }
+        stopSetupPolling();
       }
 
-      if (Array.isArray(sys.setup_logs)) {
+      if (Array.isArray(sys.setup_logs) && sys.setup_logs.length > 0) {
         sys.setup_logs.forEach((entry) => {
           if (!state.seenSetupLogIds.has(entry.id)) {
             state.seenSetupLogIds.add(entry.id);
             if (entry.id > state.lastSetupLogId) state.lastSetupLogId = entry.id;
-            appendRawLog(entry.line);
+            appendLineToSession('setup_latest', entry.line);
           }
         });
       }
     }
 
     async function downloadModules() {
-      clearLogs();
       state.lastSetupLogId = -1;
       state.seenSetupLogIds.clear();
+      ensureTerminalSession('setup_latest', 'Module Setup (4 Phases)');
       document.getElementById('log-drawer').classList.remove('hidden');
       const res = await fetch('/api/system/download-modules', { method: 'POST' });
       const data = await res.json().catch(() => ({}));
@@ -792,36 +890,6 @@
       }
       applySystemStatus(data);
       startSetupPolling();
-    }
-
-    async function uploadModelsToDrive() {
-      const res = await fetch('/api/system/drive-models/upload', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) { showToast(data.detail || 'Drive upload failed.', 'error'); return; }
-      showToast('Moving models to Google Drive...', 'info');
-      applySystemStatus(data);
-      startSetupPolling();
-    }
-
-    async function linkModelsFromDrive() {
-      clearLogs();
-      state.lastSetupLogId = -1;
-      state.seenSetupLogIds.clear();
-      document.getElementById('log-drawer').classList.remove('hidden');
-      const res = await fetch('/api/system/drive-models/link', { method: 'POST' });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) { showToast(data.detail || 'Drive link failed.', 'error'); return; }
-      showToast('Linking cached models from Google Drive...', 'info');
-      applySystemStatus(data);
-      startSetupPolling();
-    }
-
-    async function clearDriveModels() {
-      const res = await fetch('/api/system/drive-models', { method: 'DELETE' });
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) { showToast(data.detail || 'Failed to clear Drive cache.', 'error'); return; }
-      showToast('Removed cached models from Google Drive.', 'warn');
-      applySystemStatus(data);
     }
 
     // -----------------------------------------------------------------------
@@ -839,8 +907,8 @@
       es.addEventListener('progress', (e) => applyProgress(JSON.parse(e.data)));
       es.addEventListener('log', (e) => {
         const entry = JSON.parse(e.data);
-        if (typeof entry === 'string') appendRawLog(entry);
-        else appendLogEntry(entry);
+        if (typeof entry === 'string') appendLineToSession(state.activeSessionKey || 'dub_latest', entry);
+        else appendJobLogEntry(entry);
       });
     }
 
@@ -864,6 +932,11 @@
         const snap = await res.json();
         applyJobSnapshot(snap);
       } catch (_) {}
+    }
+
+    function currentDubSessionKey(snap) {
+      if (snap?.db_job_id) return `dub_${snap.db_job_id}`;
+      return state.activeSessionKey && state.activeSessionKey.startsWith('dub_') ? state.activeSessionKey : 'dub_latest';
     }
 
     function applyJobSnapshot(snap) {
@@ -892,10 +965,20 @@
       if (snap.progress) applyProgress(snap.progress);
       updateTopStatusBar(snap);
 
+      const sKey = currentDubSessionKey(snap);
+      if (isRunning || (Array.isArray(snap.logs) && snap.logs.length > 0)) {
+        const fname = snap.video_path ? snap.video_path.split(/[\\/]/).pop() : (state.selectedVideo?.filename || 'video');
+        const sess = ensureTerminalSession(sKey, `Dubbing: ${fname} (${snap.mode}, ${snap.script_source})`);
+        sess.status = snap.status === 'idle' ? sess.status : snap.status;
+        sess.elapsedS = snap.elapsed_s || sess.elapsedS;
+        sess.stageTimings = snap.stage_timings || sess.stageTimings;
+        state.activeSessionKey = sKey;
+      }
+
       if (Array.isArray(snap.logs)) {
         snap.logs.forEach((entry) => {
-          if (typeof entry === 'string') appendRawLog(entry);
-          else appendLogEntry(entry);
+          if (typeof entry === 'string') appendLineToSession(sKey, entry);
+          else appendJobLogEntry(entry, sKey);
         });
       }
 
@@ -905,16 +988,33 @@
       if (isRunning) {
         const startMark = Date.now() - state.elapsedBase * 1000;
         state.timerHandle = setInterval(() => renderTimer((Date.now() - startMark) / 1000), 500);
+        const st = snap.stage || snap.progress?.stage || 1;
+        const stLabel = snap.stage_label || snap.progress?.label || 'Running';
+        updateCmdStatusBar('running', `Stage ${st}/6: ${stLabel}`, state.elapsedBase, state.stageTimings);
       }
 
       if (snap.status === 'completed' && prevStatus !== 'completed') {
+        const sess = state.terminalSessions.find(s => s.key === sKey);
+        if (sess) { sess.status = 'completed'; sess.elapsedS = snap.elapsed_s || 0; sess.stageTimings = state.stageTimings; renderTerminalSessions(); }
+        updateCmdStatusBar('completed', 'Dubbing complete', snap.elapsed_s || 0, state.stageTimings);
         showToast('Dubbing complete! Loading output video and script...', 'success');
         handleJobCompleted(snap);
         loadJobHistory();
       } else if (snap.status === 'failed' && prevStatus === 'running') {
-        showToast('Pipeline failed. Check live stdout logs for details.', 'error');
+        const sess = state.terminalSessions.find(s => s.key === sKey);
+        if (sess) { sess.status = 'failed'; sess.elapsedS = snap.elapsed_s || 0; renderTerminalSessions(); }
+        updateCmdStatusBar('failed', snap.detail || 'Pipeline error', snap.elapsed_s || 0, state.stageTimings);
+        showToast('Pipeline failed. Check terminal logs for details.', 'error');
         loadJobHistory();
       }
+    }
+
+    function appendJobLogEntry(entry, sKeyOverride) {
+      if (!entry || typeof entry.id !== 'number') return;
+      if (state.seenLogIds.has(entry.id)) return;
+      state.seenLogIds.add(entry.id);
+      if (entry.id > state.lastLogId) state.lastLogId = entry.id;
+      appendLineToSession(sKeyOverride || state.activeSessionKey || 'dub_latest', entry.line);
     }
 
     function updateActionButtons(isRunning) {
@@ -966,8 +1066,6 @@
 
     function applyProgress(prog) {
       const pct = prog.percent ?? 0;
-      state.currentStage = prog.stage || 0;
-      state.currentPercent = pct;
       document.getElementById('progress-bar').style.width = `${pct}%`;
       document.getElementById('job-percent').textContent = `${pct}%`;
       if (prog.detail) document.getElementById('job-detail').textContent = prog.detail;
@@ -1010,7 +1108,7 @@
     }
 
     function formatDur(sec) {
-      if (typeof sec !== 'number' || !isFinite(sec)) return '';
+      if (typeof sec !== 'number' || !isFinite(sec)) return '0.0s';
       if (sec >= 60) {
         const m = Math.floor(sec / 60);
         const s = Math.round(sec % 60);
@@ -1033,47 +1131,28 @@
       document.getElementById('job-timer').textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
     }
 
-    function appendLogEntry(entry) {
-      if (!entry || typeof entry.id !== 'number') return;
-      if (state.seenLogIds.has(entry.id)) return;
-      state.seenLogIds.add(entry.id);
-      if (entry.id > state.lastLogId) state.lastLogId = entry.id;
-      appendRawLog(entry.line);
-    }
-
-    function appendRawLog(line) {
-      const pre = document.getElementById('log-output');
-      pre.textContent += line + '\n';
-      pre.scrollTop = pre.scrollHeight;
-    }
-
-    function clearLogs() { document.getElementById('log-output').textContent = ''; }
     function toggleLogDrawer() { document.getElementById('log-drawer').classList.toggle('hidden'); }
 
     async function copyLogs() {
       const btn = document.getElementById('btn-copy-logs');
-      const videoName = state.selectedVideo ? state.selectedVideo.relative_path : 'None';
-      const modeLabel = state.mode === 'preview_60s' ? '60s Preview' : 'Full Video';
-      const stageNames = { '1': 'Demucs', '2': 'Diarization', '3': 'Script', '4': 'Polish', '5': 'IndexTTS-2.5', '6': 'Mix & Mux' };
-      const timingLines = Object.keys(stageNames)
-        .filter(k => typeof state.stageTimings?.[k] === 'number')
-        .map(k => `  Stage ${k} (${stageNames[k]}): ${formatDur(state.stageTimings[k])}`);
-      const totalSec = Object.values(state.stageTimings || {}).reduce((a, b) => a + (typeof b === 'number' ? b : 0), 0);
-      if (timingLines.length > 0) timingLines.push(`  Total: ${formatDur(totalSec)}`);
-      const stdoutText = document.getElementById('log-output').textContent || '(no logs)';
-      const report = [
-        '=== AI DUBBING STUDIO DEBUG REPORT ===',
+      const header = [
+        '=== AI DUBBING STUDIO MULTI-PROCESS DEBUG REPORT ===',
         `User: ${state.user ? state.user.username : 'Unknown'}`,
-        `Video: ${videoName}`,
-        `Mode: ${modeLabel}`,
-        `Script Source: ${state.scriptSource}`,
-        `Status: ${state.jobStatus.toUpperCase()}`,
-        'Stage Timings:',
-        ...(timingLines.length > 0 ? timingLines : ['  (no stage timings yet)']),
+        `Selected Video: ${state.selectedVideo ? state.selectedVideo.relative_path : 'None'}`,
+        `Modules Ready: ${state.modulesReady}`,
+        `Sessions Recorded: ${state.terminalSessions.length}`,
         '',
-        '--- STDOUT / STDERR ---',
-        stdoutText.trimEnd(),
-      ].join('\n');
+      ];
+      const body = state.terminalSessions.map((sess) => {
+        const timings = formatTimingSummary(sess.stageTimings);
+        return [
+          `--- SESSION #${sess.num}: ${sess.title} [${sess.status.toUpperCase()}] (${sess.startedAtStr}, ${formatDur(sess.elapsedS || 0)}) ---`,
+          ...(timings ? [`Timings: ${timings}`] : []),
+          ...(sess.lines.length > 0 ? sess.lines : ['(no output)']),
+          '',
+        ].join('\n');
+      });
+      const report = [...header, ...body].join('\n');
 
       try {
         await navigator.clipboard.writeText(report);
@@ -1239,7 +1318,6 @@
 
     async function startJob(extractOnly, resumeFromScript) {
       if (!state.selectedVideo || !state.modulesReady) return;
-      clearLogs();
       state.lastLogId = -1;
       state.seenLogIds.clear();
       state.jobStatus = 'running';
@@ -1290,6 +1368,9 @@
     async function cancelJob() {
       const res = await fetch('/api/jobs/cancel', { method: 'POST' });
       if (res.ok) {
+        const sess = state.terminalSessions.find(s => s.key === state.activeSessionKey);
+        if (sess && sess.status === 'running') { sess.status = 'cancelled'; renderTerminalSessions(); }
+        updateCmdStatusBar('idle', 'Job cancelled by user.', 0, null);
         showToast('Job cancelled.', 'warn');
         await pollJobStatus();
         loadJobHistory();
