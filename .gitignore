@@ -16,7 +16,7 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Runtime working & output directories
+# Runtime working, database & model directories
 work_temp/
 output/
 input/
@@ -24,6 +24,10 @@ separated/
 example_output/
 Example Output/
 demo/
+.models/
+checkpoints/
+*.db
+*.sqlite*
 
 # Secrets & environment
 .env
