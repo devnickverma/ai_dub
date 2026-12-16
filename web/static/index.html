@@ -804,11 +804,16 @@
     }
 
     async function linkModelsFromDrive() {
+      clearLogs();
+      state.lastSetupLogId = -1;
+      state.seenSetupLogIds.clear();
+      document.getElementById('log-drawer').classList.remove('hidden');
       const res = await fetch('/api/system/drive-models/link', { method: 'POST' });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { showToast(data.detail || 'Drive link failed.', 'error'); return; }
-      showToast('Linked cached models from Google Drive.', 'success');
+      showToast('Linking cached models from Google Drive...', 'info');
       applySystemStatus(data);
+      startSetupPolling();
     }
 
     async function clearDriveModels() {

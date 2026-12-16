@@ -87,9 +87,9 @@ def _model_specs() -> list[dict[str, str]]:
     return [
         {
             "model_key": "index-tts-2.5",
-            "display_name": "IndexTTS-2.5 & .venv",
-            "local_path": INDEX_TTS_DIR,
-            "drive_path": os.path.join(DRIVE_MODELS_DIR, "index-tts"),
+            "display_name": "IndexTTS-2.5 Checkpoints",
+            "local_path": os.path.join(INDEX_TTS_DIR, "checkpoints"),
+            "drive_path": os.path.join(DRIVE_MODELS_DIR, "index-tts", "checkpoints"),
         },
         {
             "model_key": "huggingface-cache",
@@ -108,6 +108,12 @@ def _model_specs() -> list[dict[str, str]]:
             "display_name": "Demucs (htdemucs) & Torch Hub",
             "local_path": os.path.join(home, ".cache", "torch"),
             "drive_path": os.path.join(DRIVE_MODELS_DIR, "torch"),
+        },
+        {
+            "model_key": "bigvgan-build",
+            "display_name": "BigVGAN CUDA Extension Build",
+            "local_path": os.path.join(home, ".cache", "torch_extensions"),
+            "drive_path": os.path.join(DRIVE_MODELS_DIR, "bigvgan_build"),
         },
     ]
 
@@ -367,31 +373,31 @@ class SystemManager:
         if not self.drive_models_cached():
             raise HTTPException(status_code=404, detail="No cached models found in Google Drive.")
         with self._lock:
-            if self.transfer_state != "idle":
-                raise HTTPException(status_code=409, detail="A Drive model transfer is already in progress.")
-            self.transfer_state = "linking"
-            self.transfer_percent = 50
-            self.transfer_detail = "Linking cached models from Google Drive..."
-        try:
-            for spec in _model_specs():
-                local_p = spec["local_path"]
-                drive_p = spec["drive_path"]
-                if not os.path.exists(drive_p):
-                    continue
-                if os.path.islink(local_p):
-                    os.unlink(local_p)
-                elif os.path.exists(local_p):
-                    shutil.rmtree(local_p, ignore_errors=True)
-                os.makedirs(os.path.dirname(local_p), exist_ok=True)
-                os.symlink(drive_p, local_p)
-            for d in ("/content/input", "/content/output", "/content/work_temp"):
-                os.makedirs(d, exist_ok=True)
-            self.sync_model_registry()
-        finally:
-            with self._lock:
-                self.transfer_state = "idle"
-                self.transfer_percent = 100
-                self.transfer_detail = "Linked cached models from Google Drive."
+            if self.setup_state == "running" and self.setup_proc is not None and self.setup_proc.poll() is None:
+                raise HTTPException(status_code=409, detail="Module setup is already running.")
+            if not SETUP_SCRIPT.is_file():
+                raise HTTPException(status_code=500, detail="setup_modules.py not found.")
+
+            env = os.environ.copy()
+            env["PYTHONUNBUFFERED"] = "1"
+            self.setup_proc = subprocess.Popen(
+                [sys.executable, "-u", str(SETUP_SCRIPT), "--link-from-drive"],
+                cwd=str(REPO_ROOT),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+                bufsize=1,
+                env=env,
+            )
+            self.setup_state = "running"
+            self.setup_phase = 1
+            self.setup_label = "Link Drive Models"
+            self.setup_percent = 5
+            self.setup_detail = "Preparing runtime & linking cached models from Drive..."
+            self.setup_logs.clear()
+
+        t = threading.Thread(target=self._setup_reader, args=(self.setup_proc,), daemon=True)
+        t.start()
         return self.status_snapshot()
 
     def clear_drive_models(self) -> dict[str, Any]:
