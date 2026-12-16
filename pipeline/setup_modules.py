@@ -82,11 +82,11 @@ def main() -> None:
         run_streamed(["git", "clone", "https://github.com/index-tts/index-tts.git", INDEX_TTS_DIR])
     run_streamed(["uv", "sync"], cwd=INDEX_TTS_DIR)
 
-    emit_setup(2, "IndexTTS-2.5 Environment", 45, "Installing Demucs, Deepgram, Gemini, RapidOCR, Whisper...")
+    emit_setup(2, "IndexTTS-2.5 Environment", 45, "Installing Demucs, Gemini, Whisper...")
     run_streamed([
         "uv", "pip", "install", "--python", VENV_PYTHON,
-        "demucs", "deepgram-sdk", "google-genai", "pydantic", "pydub",
-        "huggingface_hub[cli]", "rapidocr-onnxruntime", "openai-whisper",
+        "demucs", "google-genai", "pydantic", "pydub",
+        "huggingface_hub[cli]", "openai-whisper",
         "opencv-python>=4.10.0.84", "numpy==2.2.6",
         "fastapi", "uvicorn[standard]", "python-multipart",
         "sqlalchemy>=2.0.0", "bcrypt>=4.1.0", "PyJWT>=2.8.0",
@@ -105,7 +105,7 @@ def main() -> None:
     # ------------------------------------------------------------------
     # Phase 4/4: Compile BigVGAN CUDA & Pre-Warm Auxiliary Models
     # ------------------------------------------------------------------
-    emit_setup(4, "Compile & Pre-Warm", 80, "Initializing IndexTTS2, BigVGAN CUDA, RapidOCR, htdemucs, Whisper...")
+    emit_setup(4, "Compile & Pre-Warm", 80, "Initializing IndexTTS2, BigVGAN CUDA, htdemucs, Whisper...")
     log("Phase 4/4: Compiling BigVGAN CUDA kernel and pre-warming auxiliary models...")
     prewarm_code = """import inspect
 import os
@@ -130,7 +130,20 @@ if os.path.isdir(hf_cache):
             print(f" -> Cleaning partial HF cache directory: {sub}", flush=True)
             shutil.rmtree(sub, ignore_errors=True)
 
-print(" -> [1/4] Initializing IndexTTS2 (w2v-bert-2.0, MaskGCT, CAMPPlus, BigVGAN CUDA, WeText FSTs)...", flush=True)
+print(" -> [1/3] Initializing IndexTTS2 (w2v-bert-2.0, MaskGCT, CAMPPlus, BigVGAN CUDA, En TextNormalizer)...", flush=True)
+# Skip unused Chinese zh_normalizer FST compilation when wetext is imported
+try:
+    import wetext
+    if hasattr(wetext, "Normalizer"):
+        _orig_init = wetext.Normalizer.__init__
+        def _en_only_init(self, *args, **kwargs):
+            if kwargs.get("lang") == "zh":
+                return
+            return _orig_init(self, *args, **kwargs)
+        wetext.Normalizer.__init__ = _en_only_init
+except Exception:
+    pass
+
 from indextts.infer_v2_5 import IndexTTS2
 
 init_params = inspect.signature(IndexTTS2.__init__).parameters
@@ -148,17 +161,12 @@ del tts
 if torch.cuda.is_available():
     torch.cuda.empty_cache()
 
-print(" -> [2/4] Initializing RapidOCR...", flush=True)
-from rapidocr_onnxruntime import RapidOCR
-_ocr = RapidOCR()
-del _ocr
-
-print(" -> [3/4] Downloading Demucs (htdemucs)...", flush=True)
+print(" -> [2/3] Downloading Demucs (htdemucs)...", flush=True)
 from demucs.pretrained import get_model
 _dem = get_model("htdemucs")
 del _dem
 
-print(" -> [4/4] Downloading Whisper (turbo)...", flush=True)
+print(" -> [3/3] Downloading Whisper (turbo)...", flush=True)
 import whisper
 _device = "cuda" if torch.cuda.is_available() else "cpu"
 _w = whisper.load_model("turbo", device=_device)

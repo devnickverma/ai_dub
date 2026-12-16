@@ -414,7 +414,7 @@ class JobManager:
         user_id: int,
         video_path: str,
         mode: str = "preview_60s",
-        script_source: str = "auto",
+        script_source: str = "whisper",
         extract_only: bool = False,
         resume_from_script: str = "",
     ) -> dict[str, Any]:
@@ -422,8 +422,28 @@ class JobManager:
             if self.status == "running" and self.process is not None and self.process.poll() is None:
                 raise HTTPException(status_code=409, detail="A dubbing job is already running.")
 
+            # Persist initial job row in SQLite
+            db = SessionLocal()
+            try:
+                db_job = DubbingJob(
+                    user_id=user_id,
+                    video_name=Path(video_path).name if video_path else "unknown",
+                    video_path=video_path,
+                    mode=mode,
+                    script_source="whisper",
+                    status="running",
+                    stage_timings_json="{}",
+                    output_path="",
+                )
+                db.add(db_job)
+                db.commit()
+                db.refresh(db_job)
+                db_job_id = db_job.id
+            finally:
+                db.close()
+
             python_bin = VENV_PYTHON if os.path.exists(VENV_PYTHON) else sys.executable
-            cmd = [python_bin, "-u", str(PIPELINE_SCRIPT), "--script-source", script_source]
+            cmd = [python_bin, "-u", str(PIPELINE_SCRIPT), "--job-id", str(db_job_id)]
             if video_path:
                 cmd.extend(["--input-video", video_path])
             if mode == "preview_60s":
@@ -448,26 +468,6 @@ class JobManager:
             }
             if os.name == "posix":
                 popen_kwargs["start_new_session"] = True
-
-            # Persist initial job row in SQLite
-            db = SessionLocal()
-            try:
-                db_job = DubbingJob(
-                    user_id=user_id,
-                    video_name=Path(video_path).name if video_path else "unknown",
-                    video_path=video_path,
-                    mode=mode,
-                    script_source=script_source,
-                    status="running",
-                    stage_timings_json="{}",
-                    output_path="",
-                )
-                db.add(db_job)
-                db.commit()
-                db.refresh(db_job)
-                db_job_id = db_job.id
-            finally:
-                db.close()
 
             self.process = subprocess.Popen(cmd, **popen_kwargs)
             self._cancelled_by_user = False
@@ -1036,12 +1036,10 @@ async def start_job(
     if not system_manager.modules_ready():
         raise HTTPException(
             status_code=400,
-            detail="Essential AI models are not installed yet. Download or link models first.",
+            detail="Essential AI models are not installed yet. Download modules first.",
         )
     if req.mode not in ("preview_60s", "full"):
         raise HTTPException(status_code=400, detail="mode must be 'preview_60s' or 'full'")
-    if req.script_source not in ("auto", "ocr", "audio"):
-        raise HTTPException(status_code=400, detail="script_source must be 'auto', 'ocr', or 'audio'")
 
     resume_path = ""
     if req.resume_from_script:

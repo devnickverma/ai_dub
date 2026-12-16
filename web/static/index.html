@@ -67,14 +67,14 @@
               <div class="text-zinc-500 mt-0.5">Isolates clean dialogue stems while preserving SFX and music.</div>
             </div>
             <div class="border border-zinc-800 bg-zinc-950/70 rounded p-3">
-              <div class="font-mono text-[10px] text-emerald-400">02 &bull; DEEPGRAM NOVA-2</div>
-              <div class="font-medium text-zinc-200 mt-0.5">Diarization &amp; Voice Profiles</div>
-              <div class="text-zinc-500 mt-0.5">Extracts peak-energy reference clips per speaker.</div>
+              <div class="font-mono text-[10px] text-emerald-400">02 &bull; SILENCE-AWARE CHUNKING</div>
+              <div class="font-medium text-zinc-200 mt-0.5">Dialogue- &amp; Action-Safe Splits</div>
+              <div class="text-zinc-500 mt-0.5">Splits long videos only on vocal-free pauses with &plusmn;0.35s safety padding.</div>
             </div>
             <div class="border border-zinc-800 bg-zinc-950/70 rounded p-3">
-              <div class="font-mono text-[10px] text-emerald-400">03 &bull; RAPIDOCR / WHISPER TURBO</div>
-              <div class="font-medium text-zinc-200 mt-0.5">Dual Script Engine</div>
-              <div class="text-zinc-500 mt-0.5">Fast burned-in subtitle OCR or direct speech transcription.</div>
+              <div class="font-mono text-[10px] text-emerald-400">03 &bull; WHISPER TURBO + CAMPPLUS</div>
+              <div class="font-medium text-zinc-200 mt-0.5">Word Timing &amp; Global Speaker Bank</div>
+              <div class="text-zinc-500 mt-0.5">Local speaker clustering with F0 pitch &amp; vocal-onset snapping.</div>
             </div>
             <div class="border border-zinc-800 bg-zinc-950/70 rounded p-3">
               <div class="font-mono text-[10px] text-emerald-400">04 &bull; GEMINI</div>
@@ -182,12 +182,6 @@
       </div>
 
       <div class="flex items-center gap-2 shrink-0">
-        <div class="inline-flex rounded-md bg-zinc-950 border border-zinc-800 p-0.5 text-xs" title="Script extraction source">
-          <button id="src-auto" onclick="setScriptSource('auto')" class="px-2 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition">Auto</button>
-          <button id="src-ocr" onclick="setScriptSource('ocr')" class="px-2 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">OCR (Subtitles)</button>
-          <button id="src-audio" onclick="setScriptSource('audio')" class="px-2 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">Audio (Speech)</button>
-        </div>
-
         <div class="inline-flex rounded-md bg-zinc-950 border border-zinc-800 p-0.5 text-xs">
           <button id="mode-preview" onclick="setMode('preview_60s')" class="px-2.5 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition">60s Preview</button>
           <button id="mode-full" onclick="setMode('full')" class="px-2.5 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">Full Video</button>
@@ -314,14 +308,14 @@
                 <span class="text-[10px] font-mono text-zinc-500">02</span>
                 <span class="step-time text-[10px] font-mono text-zinc-400">Pending</span>
               </div>
-              <div class="font-medium text-zinc-300 truncate">Diarization</div>
+              <div class="font-medium text-zinc-300 truncate">Chunking</div>
             </div>
             <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="3">
               <div class="flex items-center justify-between gap-1">
                 <span class="text-[10px] font-mono text-zinc-500">03</span>
                 <span class="step-time text-[10px] font-mono text-zinc-400">Pending</span>
               </div>
-              <div id="stage-3-title" class="font-medium text-zinc-300 truncate">OCR / Script</div>
+              <div id="stage-3-title" class="font-medium text-zinc-300 truncate">Whisper+CAMPPlus</div>
             </div>
             <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="4">
               <div class="flex items-center justify-between gap-1">
@@ -1045,7 +1039,6 @@
       if (snap.stage_timings && typeof snap.stage_timings === 'object') {
         state.stageTimings = snap.stage_timings;
       }
-      if (snap.script_source && isRunning) updateStage3Label(snap.script_source);
       if (snap.progress) applyProgress(snap.progress);
       updateTopStatusBar(snap);
 
@@ -1201,13 +1194,7 @@
       return `${sec.toFixed(1)}s`;
     }
 
-    function updateStage3Label(src) {
-      const titleEl = document.getElementById('stage-3-title');
-      if (!titleEl) return;
-      if (src === 'audio') titleEl.textContent = 'Speech (Whisper)';
-      else if (src === 'ocr') titleEl.textContent = 'OCR (Subtitles)';
-      else titleEl.textContent = 'OCR / Script';
-    }
+    function updateStage3Label() {}
 
     function renderTimer(sec) {
       const m = Math.floor(sec / 60);
@@ -1498,19 +1485,23 @@
       }
 
       container.innerHTML = '';
+      const maxSpk = Math.max(3, ...lines.map(l => parseInt(l.speaker, 10) || 0));
       lines.forEach((line, idx) => {
+        const curSpk = parseInt(line.speaker, 10) || 0;
+        let spkOptions = '';
+        for (let s = 0; s <= maxSpk; s++) {
+          spkOptions += `<option value="${s}" ${s === curSpk ? 'selected' : ''}>Spk ${s}</option>`;
+        }
         const row = document.createElement('div');
         row.className = 'border border-zinc-800 bg-zinc-900/50 rounded-md p-3 flex flex-col gap-2';
         row.innerHTML = `
           <div class="flex items-center justify-between gap-3 flex-wrap">
             <div class="flex items-center gap-2">
               <span class="text-[11px] font-mono text-zinc-400">[${line.start.toFixed(2)}s - ${line.end.toFixed(2)}s]</span>
-              <label class="inline-flex items-center gap-1 text-[11px] font-mono bg-zinc-950 border border-zinc-800 rounded px-2 py-0.5 text-zinc-300">
-                Spk
-                <input type="number" min="0" max="20" value="${line.speaker}"
-                  onchange="updateScriptLine(${idx}, 'speaker', parseInt(this.value, 10) || 0)"
-                  class="w-10 bg-transparent text-zinc-100 focus:outline-none text-center" />
-              </label>
+              <select onchange="updateScriptLine(${idx}, 'speaker', parseInt(this.value, 10) || 0)"
+                class="bg-zinc-950 border border-zinc-800 rounded px-2 py-0.5 text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-emerald-600">
+                ${spkOptions}
+              </select>
               <input type="text" placeholder="Character" value="${escapeAttr(line.character_name || '')}"
                 oninput="updateScriptLine(${idx}, 'character_name', this.value)"
                 class="w-28 bg-zinc-950 border border-zinc-800 rounded px-2 py-0.5 text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-emerald-600" />

@@ -41,6 +41,7 @@ class DubbingJob(Base):
 
     user = relationship("User", back_populates="jobs")
     script_entries = relationship("ScriptEntry", back_populates="job", cascade="all, delete-orphan")
+    chunks = relationship("DubbingChunk", back_populates="job", cascade="all, delete-orphan")
 
 
 class ScriptEntry(Base):
@@ -56,6 +57,21 @@ class ScriptEntry(Base):
     english_text = Column(Text, nullable=False, default="")
 
     job = relationship("DubbingJob", back_populates="script_entries")
+
+
+class DubbingChunk(Base):
+    __tablename__ = "dubbing_chunks"
+
+    id = Column(Integer, primary_key=True, index=True)
+    job_id = Column(Integer, ForeignKey("dubbing_jobs.id"), nullable=False, index=True)
+    chunk_index = Column(Integer, nullable=False)
+    start_sec = Column(Float, nullable=False, default=0.0)
+    end_sec = Column(Float, nullable=False, default=0.0)
+    status = Column(String(32), nullable=False, default="pending")  # pending | completed
+    utterances_json = Column(Text, nullable=False, default="[]")
+    updated_at = Column(DateTime(timezone=True), nullable=False, default=_utcnow, onupdate=_utcnow)
+
+    job = relationship("DubbingJob", back_populates="chunks")
 
 
 class ModelRegistry(Base):
