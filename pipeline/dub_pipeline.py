@@ -682,7 +682,12 @@ def run_pipeline(
                 w_model = whisper.load_model("turbo")
                 log(" -> Transcribing audio with Whisper (turbo)...")
                 emit_progress(3, stage3_label, 40, 100, detail="Transcribing audio (Whisper turbo)...", callback=progress_cb, stage_timings=stage_timings)
-                w_res = w_model.transcribe(vocals_path, fp16=torch.cuda.is_available(), verbose=False)
+                w_res = w_model.transcribe(
+                    vocals_path,
+                    fp16=torch.cuda.is_available(),
+                    verbose=False,
+                    condition_on_previous_text=False,
+                )
                 utterances_data = [
                     {
                         "speaker": assign_speaker(seg["start"], seg["end"], dg_utterances),
@@ -982,13 +987,35 @@ def run_pipeline(
     log("5/6: Synthesizing English dialogue with IndexTTS-2.5...")
     emit_progress(5, "IndexTTS-2.5", 0, max(1, len(target_utts)), detail="Loading IndexTTS-2.5...", callback=progress_cb, stage_timings=stage_timings)
 
+    # Self-healing guard: remove any partial/empty HF cache directories before IndexTTS2 loads
+    hf_cache_dir = "/content/index-tts/checkpoints/hf_cache"
+    if os.path.isdir(hf_cache_dir):
+        for entry in os.listdir(hf_cache_dir):
+            sub = os.path.join(hf_cache_dir, entry)
+            if not os.path.isdir(sub):
+                continue
+            has_weights = any(
+                fn.endswith((".safetensors", ".bin", ".pth", ".pt"))
+                for _, _, files in os.walk(sub)
+                for fn in files
+            )
+            if not has_weights:
+                log(f"⚠️ WARNING: Removing partial/corrupted HF cache directory: {sub}")
+                shutil.rmtree(sub, ignore_errors=True)
+
     from indextts.infer_v2_5 import IndexTTS2
 
-    tts = IndexTTS2(
-        cfg_path="/content/index-tts/checkpoints/config.yaml",
-        model_dir="/content/index-tts/checkpoints",
-        use_bf16=torch.cuda.is_bf16_supported(),
-    )
+    init_params = inspect.signature(IndexTTS2.__init__).parameters
+    tts_kwargs: dict[str, Any] = {
+        "cfg_path": "/content/index-tts/checkpoints/config.yaml",
+        "model_dir": "/content/index-tts/checkpoints",
+    }
+    if "use_fp16" in init_params:
+        tts_kwargs["use_fp16"] = torch.cuda.is_available()
+    if "use_bf16" in init_params:
+        tts_kwargs["use_bf16"] = torch.cuda.is_bf16_supported()
+
+    tts = IndexTTS2(**tts_kwargs)
     supports_duration_factor = "duration_factor" in inspect.signature(tts.infer).parameters
 
     total_ms = int(test_seconds * 1000) if test_seconds > 0 else len(full_vocals)

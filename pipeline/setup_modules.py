@@ -107,39 +107,70 @@ def main() -> None:
     # ------------------------------------------------------------------
     emit_setup(4, "Compile & Pre-Warm", 80, "Initializing IndexTTS2, BigVGAN CUDA, RapidOCR, htdemucs, Whisper...")
     log("Phase 4/4: Compiling BigVGAN CUDA kernel and pre-warming auxiliary models...")
-    prewarm_code = """import sys
+    prewarm_code = """import inspect
+import os
+import shutil
+import sys
 import torch
 
 sys.path.append("/content/index-tts")
-print(" -> Initializing IndexTTS2 (w2v-bert-2.0, MaskGCT, CAMPPlus, BigVGAN CUDA, WeText FSTs)...", flush=True)
+
+hf_cache = "/content/index-tts/checkpoints/hf_cache"
+if os.path.isdir(hf_cache):
+    for entry in os.listdir(hf_cache):
+        sub = os.path.join(hf_cache, entry)
+        if not os.path.isdir(sub):
+            continue
+        has_weights = any(
+            fn.endswith((".safetensors", ".bin", ".pth", ".pt"))
+            for _, _, files in os.walk(sub)
+            for fn in files
+        )
+        if not has_weights:
+            print(f" -> Cleaning partial HF cache directory: {sub}", flush=True)
+            shutil.rmtree(sub, ignore_errors=True)
+
+print(" -> [1/4] Initializing IndexTTS2 (w2v-bert-2.0, MaskGCT, CAMPPlus, BigVGAN CUDA, WeText FSTs)...", flush=True)
 from indextts.infer_v2_5 import IndexTTS2
-tts = IndexTTS2(
-    cfg_path="/content/index-tts/checkpoints/config.yaml",
-    model_dir="/content/index-tts/checkpoints",
-    use_bf16=torch.cuda.is_bf16_supported(),
-)
+
+init_params = inspect.signature(IndexTTS2.__init__).parameters
+tts_kwargs = {
+    "cfg_path": "/content/index-tts/checkpoints/config.yaml",
+    "model_dir": "/content/index-tts/checkpoints",
+}
+if "use_fp16" in init_params:
+    tts_kwargs["use_fp16"] = torch.cuda.is_available()
+if "use_bf16" in init_params:
+    tts_kwargs["use_bf16"] = torch.cuda.is_bf16_supported()
+
+tts = IndexTTS2(**tts_kwargs)
 del tts
-torch.cuda.empty_cache()
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
 
-print(" -> Initializing RapidOCR...", flush=True)
+print(" -> [2/4] Initializing RapidOCR...", flush=True)
 from rapidocr_onnxruntime import RapidOCR
-_ = RapidOCR()
+_ocr = RapidOCR()
+del _ocr
 
-print(" -> Downloading Demucs (htdemucs)...", flush=True)
+print(" -> [3/4] Downloading Demucs (htdemucs)...", flush=True)
 from demucs.pretrained import get_model
-_ = get_model("htdemucs")
+_dem = get_model("htdemucs")
+del _dem
 
-print(" -> Downloading Whisper (turbo)...", flush=True)
+print(" -> [4/4] Downloading Whisper (turbo)...", flush=True)
 import whisper
-_w = whisper.load_model("turbo")
+_device = "cuda" if torch.cuda.is_available() else "cpu"
+_w = whisper.load_model("turbo", device=_device)
 del _w
-torch.cuda.empty_cache()
+if torch.cuda.is_available():
+    torch.cuda.empty_cache()
 
 print(f" -> GPU Ready: {torch.cuda.is_available()} | {torch.cuda.get_device_name(0) if torch.cuda.is_available() else 'CPU'}", flush=True)
 """
     prewarm_path = Path("/tmp/prewarm_models_studio.py")
     prewarm_path.write_text(prewarm_code, encoding="utf-8")
-    run_streamed([VENV_PYTHON, str(prewarm_path)])
+    run_streamed([VENV_PYTHON, "-u", str(prewarm_path)])
 
     emit_setup(4, "Complete", 100, "All AI models and CUDA kernels are ready.")
     log("Setup complete! All essential AI modules are ready on local disk.")

@@ -133,11 +133,13 @@ class SystemManager:
         ckpt_dir = os.path.join(INDEX_TTS_DIR, "checkpoints")
         if not os.path.isfile(os.path.join(ckpt_dir, "config.yaml")):
             return False
+
         required_files = [
             (os.path.join(ckpt_dir, "gpt.pth"), 1024 * 1024 * 1024),
             (os.path.join(ckpt_dir, "s2mel.pth"), 100 * 1024 * 1024),
             (os.path.join(ckpt_dir, "codec.pth"), 100 * 1024 * 1024),
             (os.path.join(ckpt_dir, "qwen0.6bemo4-merge", "model.safetensors"), 500 * 1024 * 1024),
+            (os.path.join(ckpt_dir, "hf_cache", "campplus_cn_common.bin"), 10 * 1024 * 1024),
         ]
         for fpath, min_bytes in required_files:
             try:
@@ -145,7 +147,28 @@ class SystemManager:
                     return False
             except OSError:
                 return False
-        return True
+
+        # w2v-bert-2.0 weight (model.safetensors or pytorch_model.bin > 500 MB)
+        w2v_dir = os.path.join(ckpt_dir, "hf_cache", "w2v-bert-2.0")
+        w2v_ok = any(
+            os.path.isfile(os.path.join(w2v_dir, fname))
+            and os.path.getsize(os.path.join(w2v_dir, fname)) > 500 * 1024 * 1024
+            for fname in ("model.safetensors", "pytorch_model.bin")
+        )
+        if not w2v_ok:
+            return False
+
+        # Whisper turbo weight in ~/.cache/whisper/ (> 500 MB)
+        whisper_dir = os.path.join(os.path.expanduser("~"), ".cache", "whisper")
+        if not os.path.isdir(whisper_dir):
+            return False
+        whisper_ok = any(
+            os.path.isfile(os.path.join(whisper_dir, fn))
+            and fn.endswith(".pt")
+            and os.path.getsize(os.path.join(whisper_dir, fn)) > 500 * 1024 * 1024
+            for fn in os.listdir(whisper_dir)
+        )
+        return whisper_ok
 
     def sync_model_registry(self) -> list[dict[str, Any]]:
         db = SessionLocal()
@@ -844,6 +867,37 @@ async def auth_me(current_user: User = Depends(get_current_user)) -> dict[str, A
 # ---------------------------------------------------------------------------
 # Protected System & Google Drive Storage Routes
 # ---------------------------------------------------------------------------
+
+_GPU_INFO_CACHE: Optional[dict[str, Any]] = None
+
+
+def _get_gpu_info() -> dict[str, Any]:
+    global _GPU_INFO_CACHE
+    if _GPU_INFO_CACHE is not None:
+        return _GPU_INFO_CACHE
+    info = {"cuda_available": False, "gpu": "CPU"}
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            info = {"cuda_available": True, "gpu": torch.cuda.get_device_name(0)}
+    except Exception:
+        pass
+    _GPU_INFO_CACHE = info
+    return info
+
+
+@app.get("/api/health")
+async def health_check() -> dict[str, Any]:
+    """Lightweight unauthenticated heartbeat for Colab Runtime Connection monitor."""
+    gpu_info = _get_gpu_info()
+    return {
+        "status": "ok",
+        "gpu": gpu_info["gpu"],
+        "cuda_available": gpu_info["cuda_available"],
+        "modules_ready": system_manager.modules_ready(),
+    }
+
 
 @app.get("/api/system/status")
 async def get_system_status(

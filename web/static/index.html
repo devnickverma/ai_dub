@@ -163,13 +163,22 @@
   <!-- =================================================================== -->
   <div id="view-studio" class="hidden h-screen flex flex-col overflow-hidden">
 
+    <!-- Full-Width Runtime Disconnect Banner -->
+    <div id="runtime-disconnect-banner" class="hidden bg-red-950/90 border-b border-red-700 px-4 py-2 text-xs font-medium text-red-200 flex items-center justify-center gap-2 shrink-0">
+      <span>&#9888;&#65039; Google Colab runtime disconnected or unreachable. Reconnect your GPU runtime in Colab and re-run Cell 2.</span>
+    </div>
+
     <!-- Top Control Bar -->
     <header class="h-14 border-b border-zinc-800 bg-zinc-900/80 px-4 flex items-center justify-between gap-3 shrink-0">
       <div class="flex items-center gap-3 min-w-0">
         <div class="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" id="sse-dot" title="Live Connection"></div>
         <span class="font-semibold tracking-tight text-sm text-zinc-100 whitespace-nowrap">AI DUBBING STUDIO</span>
+        <div id="runtime-badge" class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-emerald-800/70 bg-emerald-950/50 text-[10px] font-mono text-emerald-300 shrink-0">
+          <span id="runtime-dot" class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span id="runtime-text">Runtime Connected</span>
+        </div>
         <span class="text-zinc-700">|</span>
-        <span id="selected-video-label" class="text-xs font-mono text-zinc-300 truncate max-w-sm">No video selected</span>
+        <span id="selected-video-label" class="text-xs font-mono text-zinc-300 truncate max-w-xs">No video selected</span>
       </div>
 
       <div class="flex items-center gap-2 shrink-0">
@@ -497,6 +506,9 @@
       abTarget: 'dubbed',
       activeTab: 'player',
       jobStatus: 'idle',
+      setupState: 'idle',
+      healthFailCount: 0,
+      healthTimerHandle: null,
       elapsedBase: 0,
       timerHandle: null,
       pollHandle: null,
@@ -555,6 +567,7 @@
       if (state.sseSource) { state.sseSource.close(); state.sseSource = null; }
       stopPolling();
       stopSetupPolling();
+      stopHealthHeartbeat();
       document.getElementById('view-studio').classList.add('hidden');
       document.getElementById('view-landing').classList.remove('hidden');
     }
@@ -564,11 +577,81 @@
       document.getElementById('user-pill').textContent = `${user.username} (${user.role})`;
       document.getElementById('view-landing').classList.add('hidden');
       document.getElementById('view-studio').classList.remove('hidden');
+      startHealthHeartbeat();
       pollSystemStatus();
       loadVideos();
       pollJobStatus();
       loadJobHistory();
       connectSSE();
+    }
+
+    // -----------------------------------------------------------------------
+    // Live Colab Runtime Heartbeat Monitor (/api/health)
+    // -----------------------------------------------------------------------
+    function startHealthHeartbeat() {
+      stopHealthHeartbeat();
+      pingRuntimeHealth();
+    }
+
+    function stopHealthHeartbeat() {
+      if (state.healthTimerHandle) {
+        clearTimeout(state.healthTimerHandle);
+        state.healthTimerHandle = null;
+      }
+    }
+
+    function scheduleNextHealthPing() {
+      stopHealthHeartbeat();
+      const active = state.jobStatus === 'running' || state.setupState === 'running';
+      state.healthTimerHandle = setTimeout(pingRuntimeHealth, active ? 2000 : 4000);
+    }
+
+    async function pingRuntimeHealth() {
+      const badge = document.getElementById('runtime-badge');
+      const dot = document.getElementById('runtime-dot');
+      const text = document.getElementById('runtime-text');
+      const banner = document.getElementById('runtime-disconnect-banner');
+
+      try {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 3000);
+        const res = await fetch('/api/health', { signal: controller.signal, cache: 'no-store' });
+        clearTimeout(tid);
+
+        if (res.status === 502 || res.status === 503 || res.status === 504 || !res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        state.healthFailCount = 0;
+        banner.classList.add('hidden');
+        badge.className = 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-emerald-800/70 bg-emerald-950/50 text-[10px] font-mono text-emerald-300 shrink-0';
+        dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse';
+        const gpuLbl = data.cuda_available && data.gpu ? ` (${data.gpu})` : '';
+        text.textContent = `Runtime Connected${gpuLbl}`;
+      } catch (_) {
+        state.healthFailCount += 1;
+        if (state.healthFailCount === 1) {
+          badge.className = 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-amber-800/70 bg-amber-950/50 text-[10px] font-mono text-amber-300 shrink-0';
+          dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse';
+          text.textContent = 'Reconnecting...';
+        } else {
+          badge.className = 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-red-800/70 bg-red-950/60 text-[10px] font-mono text-red-300 shrink-0';
+          dot.className = 'w-1.5 h-1.5 rounded-full bg-red-500';
+          text.textContent = 'Runtime Disconnected';
+          banner.classList.remove('hidden');
+
+          // Cleanly stop stuck timers/spinners if runtime dropped mid-job
+          if (state.timerHandle) { clearInterval(state.timerHandle); state.timerHandle = null; }
+          if (state.cmdTimerHandle) { clearInterval(state.cmdTimerHandle); state.cmdTimerHandle = null; }
+          if (state.jobStatus === 'running') {
+            state.jobStatus = 'failed';
+            updateActionButtons(false);
+            updateCmdStatusBar('failed', 'Colab runtime disconnected', state.elapsedBase, state.stageTimings);
+          }
+        }
+      } finally {
+        if (state.user) scheduleNextHealthPing();
+      }
     }
 
     function switchAuthTab(tab) {
@@ -802,6 +885,7 @@
     function applySystemStatus(sys) {
       state.systemStatus = sys;
       state.modulesReady = !!sys.modules_ready;
+      state.setupState = sys.setup_state || 'idle';
       updateActionButtons(state.jobStatus === 'running');
 
       const lockedEl = document.getElementById('env-locked');
