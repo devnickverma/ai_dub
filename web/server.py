@@ -139,6 +139,7 @@ class SystemManager:
         self.transfer_state: str = "idle"  # idle | uploading | linking | clearing
         self.transfer_percent: int = 0
         self.transfer_detail: str = ""
+        self._drive_quota_cache: Optional[tuple[float, tuple[float, float, float, str]]] = None
 
     def modules_ready(self) -> bool:
         if os.environ.get("AI_DUB_FORCE_MODULES_READY") == "1":
@@ -150,7 +151,39 @@ class SystemManager:
         ckpt_cfg = os.path.join(DRIVE_MODELS_DIR, "index-tts", "checkpoints", "config.yaml")
         return os.path.isfile(ckpt_cfg)
 
-    def get_drive_stats(self) -> dict[str, Any]:
+    @staticmethod
+    def _query_drive_quota() -> tuple[float, float, float, str]:
+        """Query Google Drive API storageQuota (limit - usage), falling back to shutil.disk_usage."""
+        try:
+            import google.auth
+            from googleapiclient.discovery import build
+
+            creds, _ = google.auth.default(scopes=["https://www.googleapis.com/auth/drive.metadata.readonly"])
+            service = build("drive", "v3", credentials=creds, cache_discovery=False)
+            about = service.about().get(fields="storageQuota").execute()
+            quota = about.get("storageQuota", {})
+            if "limit" in quota and "usage" in quota:
+                limit_b = int(quota["limit"])
+                usage_b = int(quota["usage"])
+                free_b = max(0, limit_b - usage_b)
+                return (
+                    round(limit_b / (1024 ** 3), 2),
+                    round(usage_b / (1024 ** 3), 2),
+                    round(free_b / (1024 ** 3), 2),
+                    "drive_api",
+                )
+        except Exception:
+            pass
+
+        usage = shutil.disk_usage(DRIVE_AI_DIR)
+        return (
+            round(usage.total / (1024 ** 3), 2),
+            round(usage.used / (1024 ** 3), 2),
+            round(usage.free / (1024 ** 3), 2),
+            "fuse_fallback",
+        )
+
+    def get_drive_stats(self, force_refresh: bool = False) -> dict[str, Any]:
         mounted = os.path.isdir(DRIVE_AI_DIR)
         if not mounted:
             return {
@@ -158,19 +191,23 @@ class SystemManager:
                 "drive_total_gb": 0.0,
                 "drive_used_gb": 0.0,
                 "drive_free_gb": 0.0,
+                "drive_quota_source": "unmounted",
                 "required_gb": REQUIRED_DRIVE_GB,
                 "can_upload_to_drive": False,
                 "drive_models_cached": False,
             }
-        usage = shutil.disk_usage(DRIVE_AI_DIR)
-        total_gb = round(usage.total / (1024 ** 3), 2)
-        used_gb = round(usage.used / (1024 ** 3), 2)
-        free_gb = round(usage.free / (1024 ** 3), 2)
+        now = time.time()
+        if not force_refresh and self._drive_quota_cache and (now - self._drive_quota_cache[0]) < 30.0:
+            total_gb, used_gb, free_gb, source = self._drive_quota_cache[1]
+        else:
+            total_gb, used_gb, free_gb, source = self._query_drive_quota()
+            self._drive_quota_cache = (now, (total_gb, used_gb, free_gb, source))
         return {
             "drive_mounted": True,
             "drive_total_gb": total_gb,
             "drive_used_gb": used_gb,
             "drive_free_gb": free_gb,
+            "drive_quota_source": source,
             "required_gb": REQUIRED_DRIVE_GB,
             "can_upload_to_drive": free_gb >= MIN_DRIVE_FREE_GB_FOR_UPLOAD,
             "drive_models_cached": self.drive_models_cached(),
@@ -323,7 +360,7 @@ class SystemManager:
     def start_upload_to_drive(self) -> dict[str, Any]:
         if not self.modules_ready():
             raise HTTPException(status_code=400, detail="Download essential modules before moving to Google Drive.")
-        stats = self.get_drive_stats()
+        stats = self.get_drive_stats(force_refresh=True)
         if not stats["drive_mounted"]:
             raise HTTPException(status_code=400, detail="Google Drive is not mounted.")
         if not stats["can_upload_to_drive"]:
@@ -363,6 +400,7 @@ class SystemManager:
                     os.makedirs(os.path.dirname(local_p), exist_ok=True)
                     os.symlink(drive_p, local_p)
             self.sync_model_registry()
+            self._drive_quota_cache = None
         finally:
             with self._lock:
                 self.transfer_state = "idle"
@@ -413,6 +451,7 @@ class SystemManager:
             if os.path.exists(DRIVE_MODELS_DIR):
                 shutil.rmtree(DRIVE_MODELS_DIR, ignore_errors=True)
             self.sync_model_registry()
+            self._drive_quota_cache = None
         finally:
             with self._lock:
                 self.transfer_state = "idle"
