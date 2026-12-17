@@ -262,7 +262,12 @@ export default function EditPdfGenerationPage() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2.5">
+          <div className="flex items-center gap-2.5 flex-wrap">
+            {status?.doc_profile && (
+              <span className="px-2.5 py-1 rounded text-[11px] font-mono bg-slate-900 text-slate-300 border border-slate-700 capitalize">
+                {status.doc_profile.doc_type.replace(/_/g, " ")} &bull; {status.doc_profile.tone.replace(/_/g, " ")} &bull; {status.doc_profile.reading_order.toUpperCase()}
+              </span>
+            )}
             {status?.video_stale && (
               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded text-[11px] font-mono bg-amber-950/60 text-amber-300 border border-amber-700/70">
                 <AlertTriangle className="w-3 h-3" />

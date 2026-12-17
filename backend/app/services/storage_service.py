@@ -1,7 +1,9 @@
 """Local file storage abstraction with strict path-traversal protection."""
 
+import json
 import shutil
 from pathlib import Path
+from typing import Any, Optional
 from uuid import UUID
 
 from fastapi import HTTPException
@@ -124,6 +126,31 @@ def get_page_preview_image_path(user_id: str, project_id: str, page_number: int)
     prev_dir = _safe_join(proj_dir, "previews")
     prev_dir.mkdir(parents=True, exist_ok=True)
     return _safe_join(prev_dir, f"page_{page_number:04d}.jpg")
+
+
+def get_doc_profile_path(user_id: str, project_id: str) -> Path:
+    """Resolve path for cached Stage 0 document profile JSON."""
+    proj_dir = _project_dir(user_id, project_id)
+    return _safe_join(proj_dir, "doc_profile.json")
+
+
+def save_doc_profile(user_id: str, project_id: str, profile: dict[str, Any]) -> Path:
+    """Persist Stage 0 document profile to doc_profile.json."""
+    path = get_doc_profile_path(user_id, project_id)
+    path.write_text(json.dumps(profile, indent=2), encoding="utf-8")
+    return path
+
+
+def load_doc_profile(user_id: str, project_id: str) -> Optional[dict[str, Any]]:
+    """Load cached doc_profile.json if present and valid."""
+    path = get_doc_profile_path(user_id, project_id)
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None
 
 
 def delete_project_files(user_id: str, project_id: str) -> None:

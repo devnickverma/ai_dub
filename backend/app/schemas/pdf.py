@@ -90,13 +90,44 @@ class NarratePageRequest(BaseModel):
     force_regenerate: bool = False
 
 
+DocTypeOption = Literal[
+    "auto",
+    "manga_comic",
+    "fiction_storybook",
+    "educational_textbook",
+    "notes_study",
+    "research_report",
+    "business_slides",
+    "qa_worksheet",
+    "exact_verbatim",
+    "other_custom",
+]
+
+
+DetailLevelOption = Literal["concise", "moderate", "descriptive"]
+
+
+class DocProfileSummaryOut(BaseModel):
+    doc_type: str
+    tone: str
+    reading_order: str = "ltr"
+    suggested_expressivity: int = 0
+    language_hint: str = "en"
+    source: str = "auto_ai"
+    language_note: Optional[str] = None
+
+
 class GenerateVideoRequest(BaseModel):
     start_page: Optional[int] = Field(default=None, ge=1)
     end_page: Optional[int] = Field(default=None, ge=1)
-    voice_id: str = "flux-haley-en"
-    expressivity: Optional[int] = Field(default=None, ge=-2, le=2)
+    voice_id: str = "flux-cliff-en"
+    expressivity: Optional[int] = Field(default=0, ge=-2, le=2)
     speed: float = Field(default=1.0, ge=0.5, le=1.5)
     mode: Literal["auto", "exact", "clean", "manga"] = "auto"
+    doc_type: DocTypeOption = "auto"
+    detail_level: DetailLevelOption = "moderate"
+    skip_pages: Optional[str] = Field(default=None, max_length=255)
+    custom_brief: Optional[str] = Field(default=None, max_length=500)
     force_regenerate: bool = False
 
 
@@ -105,6 +136,7 @@ class RegeneratePageRequest(BaseModel):
     voice_id: Optional[str] = None
     expressivity: Optional[int] = Field(default=None, ge=-2, le=2)
     speed: Optional[float] = Field(default=None, ge=0.5, le=1.5)
+    detail_level: Optional[DetailLevelOption] = None
 
 
 class ToggleSkipPageRequest(BaseModel):
@@ -146,4 +178,5 @@ class PdfJobStatusOut(BaseModel):
     video_duration_sec: Optional[float] = None
     video_updated_at: Optional[datetime] = None
     error: Optional[str] = None
+    doc_profile: Optional[DocProfileSummaryOut] = None
     pages: list[PdfPageStatusOut] = []

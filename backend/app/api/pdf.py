@@ -16,6 +16,7 @@ from app.core.database import SessionLocal, get_db
 from app.core.security import get_current_user
 from app.models.entities import PdfPage, Project, ScriptSegment, UsageLog, User, UserIntegration
 from app.schemas.pdf import (
+    DocProfileSummaryOut,
     GenerateVideoRequest,
     NarratePageRequest,
     PdfJobStatusOut,
@@ -60,11 +61,32 @@ def _close_bg_session(db: Session, gen: Optional[Any]) -> None:
         db.close()
 
 
+def _to_profile_summary(profile: Optional[dict[str, Any]]) -> Optional[DocProfileSummaryOut]:
+    if not profile:
+        return None
+    lang = str(profile.get("language_hint", "en")).strip().lower() or "en"
+    lang_note = (
+        "Non-English detected — narrated in English for Deepgram Flux"
+        if lang and not lang.startswith("en")
+        else None
+    )
+    return DocProfileSummaryOut(
+        doc_type=str(profile.get("doc_type", "mixed_other")),
+        tone=str(profile.get("tone", "warm_clear")),
+        reading_order=str(profile.get("reading_order", "ltr")),
+        suggested_expressivity=int(profile.get("suggested_expressivity", 0)),
+        language_hint=lang,
+        source=str(profile.get("source", "auto_ai")),
+        language_note=lang_note,
+    )
+
+
 def _get_job_state(project_id: str, page_count: int, user_id: str) -> dict[str, Any]:
     state = _PROJECT_JOBS.get(project_id)
     if state is None:
         final_path = storage_service.get_final_video_path(user_id, project_id, must_exist=False)
         video_ready = final_path.is_file()
+        cached_prof = storage_service.load_doc_profile(user_id, project_id)
         state = {
             "state": "completed" if video_ready else "idle",
             "stage": "ready" if video_ready else "idle",
@@ -79,6 +101,7 @@ def _get_job_state(project_id: str, page_count: int, user_id: str) -> dict[str, 
             "video_updated_at": datetime.fromtimestamp(final_path.stat().st_mtime, tz=timezone.utc)
             if video_ready
             else None,
+            "doc_profile": cached_prof,
             "error": None,
         }
         _PROJECT_JOBS[project_id] = state
@@ -110,7 +133,7 @@ def _decode_page_meta(seg: Optional[ScriptSegment]) -> dict[str, Any]:
     default: dict[str, Any] = {
         "model_used": None,
         "expressivity": 0,
-        "speed": 1.0,
+        "speed": deepgram_service.DEFAULT_FLUX_SPEED,
         "skipped": False,
         "skip_reason": None,
         "dg_breaks_applied": None,
@@ -123,7 +146,7 @@ def _decode_page_meta(seg: Optional[ScriptSegment]) -> dict[str, Any]:
             data = json.loads(raw)
             default["model_used"] = data.get("model_used")
             default["expressivity"] = int(data.get("expressivity", 0))
-            default["speed"] = float(data.get("speed", 1.0))
+            default["speed"] = float(data.get("speed", deepgram_service.DEFAULT_FLUX_SPEED))
             default["skipped"] = bool(data.get("skipped", False))
             default["skip_reason"] = data.get("skip_reason")
             default["dg_breaks_applied"] = data.get("dg_breaks_applied")
@@ -131,6 +154,48 @@ def _decode_page_meta(seg: Optional[ScriptSegment]) -> dict[str, Any]:
         except Exception:
             pass
     return default
+
+
+def parse_skip_pages(skip_pages: Optional[str], start_page: int, end_page: int) -> set[int]:
+    """Parse '3, 5, 12-14' into a set of 1-indexed page numbers within [start_page, end_page]."""
+    raw = (skip_pages or "").strip()
+    if not raw:
+        return set()
+    selected: set[int] = set()
+    for token in raw.split(","):
+        part = token.strip()
+        if not part:
+            continue
+        if "-" in part:
+            pieces = part.split("-")
+            if len(pieces) != 2 or not pieces[0].strip().isdigit() or not pieces[1].strip().isdigit():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid skip_pages token '{part}'. Use comma-separated pages or ranges like '3, 5, 12-14'.",
+                )
+            lo, hi = int(pieces[0].strip()), int(pieces[1].strip())
+            if lo < 1 or hi < lo:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid skip_pages range '{part}'.",
+                )
+            for p in range(lo, hi + 1):
+                if start_page <= p <= end_page:
+                    selected.add(p)
+        else:
+            if not part.isdigit():
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid skip_pages token '{part}'. Use comma-separated pages or ranges like '3, 5, 12-14'.",
+                )
+            p = int(part)
+            if p < 1:
+                raise HTTPException(status_code=400, detail=f"Invalid page number '{part}' in skip_pages.")
+            if start_page <= p <= end_page:
+                selected.add(p)
+    if len(selected) >= (end_page - start_page + 1):
+        raise HTTPException(status_code=400, detail="Cannot skip every page in the selected range.")
+    return selected
 
 
 def _get_user_pdf_project(db: Session, user: User, project_id: str) -> Project:
@@ -332,6 +397,9 @@ def _build_status_out(db: Session, user: User, project: Project, page_count: int
         video_duration_sec=state.get("video_duration_sec"),
         video_updated_at=state.get("video_updated_at"),
         error=state.get("error"),
+        doc_profile=_to_profile_summary(
+            state.get("doc_profile") or storage_service.load_doc_profile(user.id, project.id)
+        ),
         pages=page_items,
     )
 
@@ -345,9 +413,13 @@ async def _run_generate_video_job(
     total_pdf_pages: int,
     doc_title: str,
     voice_id: str,
-    expressivity: int,
+    requested_expressivity: Optional[int],
     speed: float,
     mode: str,
+    doc_type: str,
+    detail_level: str,
+    skip_page_set: set[int],
+    custom_brief: Optional[str],
     force_regenerate: bool,
     gemini_key: str,
     deepgram_key: str,
@@ -360,22 +432,58 @@ async def _run_generate_video_job(
         page_nums = list(range(start_page, end_page + 1))
         total = max(1, len(page_nums))
 
+        # ── STAGE 0: Lightweight Document Profiling ──
+        state["stage"] = "Profiling document..."
+        state["percent"] = 3
+        cached_prof = storage_service.load_doc_profile(user_id, project_id)
+        cache_valid = (
+            not force_regenerate
+            and cached_prof is not None
+            and cached_prof.get("requested_doc_type") == doc_type
+            and (cached_prof.get("custom_brief") or "") == (custom_brief or "")
+        )
+        if cache_valid and cached_prof is not None:
+            doc_profile = cached_prof
+        else:
+            samples = pdf_service.sample_pdf_pages_for_profile(pdf_path, start_page, end_page)
+            doc_profile = await gemini_service.profile_document(
+                api_key=gemini_key,
+                samples=samples,
+                doc_title=doc_title,
+                requested_doc_type=doc_type,
+                custom_brief=custom_brief,
+            )
+            doc_profile["requested_doc_type"] = doc_type
+            doc_profile["custom_brief"] = custom_brief or ""
+            storage_service.save_doc_profile(user_id, project_id, doc_profile)
+
+        state["doc_profile"] = doc_profile
+        expressivity = (
+            requested_expressivity
+            if requested_expressivity is not None
+            else int(doc_profile.get("suggested_expressivity", 0))
+        )
+
         # ── Prepare page metadata & JPEGs ──
         page_ctx: dict[int, dict[str, Any]] = {}
         for page_num in page_nums:
             page, _ = _get_or_extract_page(db, user_id, project_id, page_num, commit=False)
             meta = _get_page_meta_segment(db, project_id, page_num)
             m = _decode_page_meta(meta)
-            page_jpeg = pdf_service.render_page_jpeg(pdf_path, page_num, max_long_side=1024, quality=78)
+            user_skipped = page_num in skip_page_set
+            _, _, is_spread = pdf_service.get_page_layout_info(pdf_path, page_num)
+            page_jpeg = pdf_service.render_page_jpeg(pdf_path, page_num, max_long_side=1152, quality=80)
             page_ctx[page_num] = {
                 "page": page,
                 "raw_text": (page.raw_text or "").strip(),
                 "jpeg": page_jpeg,
-                "script": (page.narration_script or "").strip(),
+                "is_double_spread": is_spread,
+                "script": "" if user_skipped else (page.narration_script or "").strip(),
                 "model_used": m["model_used"],
-                "status": page.status,
-                "skipped": m["skipped"] or page.status == "skipped",
-                "skip_reason": m["skip_reason"],
+                "status": "skipped" if user_skipped else page.status,
+                "skipped": True if user_skipped else (m["skipped"] or page.status == "skipped"),
+                "skip_reason": "user_skip" if user_skipped else m["skip_reason"],
+                "user_skipped": user_skipped,
                 "dg_breaks_applied": m["dg_breaks_applied"],
                 "audio_rebuilt": False,
             }
@@ -383,33 +491,43 @@ async def _run_generate_video_job(
         # ── STAGE 1: ALL Scripts Together (Parallel, Semaphore=3) ──
         stage1_done = 0
         state["stage"] = f"Stage 1/3 — Generating all scripts (0/{total} done)"
-        state["percent"] = 5
+        state["percent"] = 6
         sem_stage1 = asyncio.Semaphore(3)
 
         async def _stage1_one(pno: int) -> None:
             nonlocal stage1_done
             ctx = page_ctx[pno]
-            if not force_regenerate and (ctx["script"] or ctx["skipped"]):
+            if ctx["user_skipped"] or (not force_regenerate and (ctx["script"] or ctx["skipped"])):
                 stage1_done += 1
                 state["current_page"] = pno
                 state["stage"] = f"Stage 1/3 — Generating all scripts ({stage1_done}/{total} done)"
-                state["percent"] = 5 + int((stage1_done / total) * 30)
+                state["percent"] = 6 + int((stage1_done / total) * 29)
                 return
 
             async with sem_stage1:
                 raw_text = ctx["raw_text"]
                 image_based = pdf_service.is_page_image_based(raw_text)
+                eff_doc_type = str(doc_profile.get("doc_type", "mixed_other"))
+                send_img = ctx["jpeg"] if (
+                    eff_doc_type in ("manga_comic", "business_slides", "other_custom", "educational_textbook", "research_report", "notes_study")
+                    or mode == "manga"
+                    or image_based
+                ) else None
                 try:
                     script, _, res_status, model_used, _ = await gemini_service.prepare_page_narration(
                         api_key=gemini_key,
                         raw_text=raw_text,
                         mode=mode,  # type: ignore[arg-type]
                         emotional_cues=False,
-                        page_image_bytes=ctx["jpeg"] if (mode == "manga" or image_based) else None,
+                        page_image_bytes=send_img,
                         page_number=pno,
                         total_pages=total_pdf_pages,
                         doc_title=doc_title,
                         content_type=mode,
+                        doc_profile=doc_profile,
+                        custom_brief=custom_brief,
+                        is_double_spread=bool(ctx["is_double_spread"]),
+                        detail_level=detail_level,  # type: ignore[arg-type]
                     )
                     ctx["script"] = script
                     ctx["status"] = res_status
@@ -476,6 +594,26 @@ async def _run_generate_video_job(
                 last_prompt=ctx.get("reader_error"),
             )
         db.commit()
+
+        # All-pages-skipped guard: ensure at least 1 page produces a brief bridge clip
+        if all(page_ctx[pno].get("skipped") or page_ctx[pno]["status"] in ("skipped", "no_content", "skipped_reader_failed") for pno in page_nums):
+            first_pno = page_nums[0]
+            first_ctx = page_ctx[first_pno]
+            bridge_text = "This section only contains credits or front-matter, with no main content to narrate here."
+            first_ctx["script"] = bridge_text
+            first_ctx["status"] = "script_ready"
+            first_ctx["skipped"] = False
+            first_ctx["skip_reason"] = None
+            first_ctx["page"].narration_script = bridge_text
+            first_ctx["page"].status = "script_ready"
+            _upsert_page_meta_segment(
+                db,
+                project_id,
+                first_pno,
+                emotion_style=_encode_page_meta(first_ctx.get("model_used"), expressivity, speed, skipped=False),
+                voice_id=voice_id,
+            )
+            db.commit()
 
         # ── STAGE 2: ALL Audio Narrations Together (Parallel, Semaphore=3) ──
         stage2_done = 0
@@ -560,10 +698,7 @@ async def _run_generate_video_job(
         # ── STAGE 3: Build Non-Skipped Clips (Parallel, Semaphore=2) & Combine ──
         active_pages = [pno for pno in page_nums if not page_ctx[pno].get("skipped")]
         if not active_pages:
-            raise HTTPException(
-                status_code=400,
-                detail="All pages were skipped. Include at least one page to build the video.",
-            )
+            active_pages = [page_nums[0]]
 
         state["stage"] = "Stage 3/3 — Building clips & combining final video"
         state["percent"] = 72
@@ -841,10 +976,23 @@ async def generate_project_video(
     if start_p > end_p or start_p < 1 or end_p > page_count:
         raise HTTPException(status_code=400, detail=f"Invalid page range ({start_p}..{end_p}) for {page_count}-page PDF.")
 
+    clean_brief = (req.custom_brief or "").strip() or None
+    skip_page_set = parse_skip_pages(req.skip_pages, start_p, end_p)
+    effective_doc_type = req.doc_type
+    if effective_doc_type == "auto" and req.mode != "auto":
+        mode_map = {"manga": "manga_comic", "exact": "exact_verbatim", "clean": "mixed_other"}
+        effective_doc_type = mode_map.get(req.mode, "auto")  # type: ignore[assignment]
+
+    if effective_doc_type == "other_custom" and not clean_brief:
+        raise HTTPException(
+            status_code=400,
+            detail="Please describe the document in the Custom Description field, or choose Auto.",
+        )
+
     state.update(
         {
             "state": "running",
-            "stage": "Starting video pipeline...",
+            "stage": "Profiling document...",
             "current_page": start_p,
             "total_pages": end_p - start_p + 1,
             "start_page": start_p,
@@ -852,12 +1000,6 @@ async def generate_project_video(
             "percent": 1,
             "error": None,
         }
-    )
-
-    effective_expr = (
-        req.expressivity
-        if req.expressivity is not None
-        else (2 if req.mode in ("auto", "manga") else 0)
     )
 
     task = asyncio.create_task(
@@ -870,9 +1012,13 @@ async def generate_project_video(
             total_pdf_pages=page_count,
             doc_title=project.title,
             voice_id=req.voice_id,
-            expressivity=effective_expr,
+            requested_expressivity=req.expressivity,
             speed=req.speed,
             mode=req.mode,
+            doc_type=effective_doc_type,
+            detail_level=req.detail_level,
+            skip_page_set=skip_page_set,
+            custom_brief=clean_brief,
             force_regenerate=req.force_regenerate,
             gemini_key=gemini_key,
             deepgram_key=deepgram_key,
@@ -953,13 +1099,16 @@ async def regenerate_page_from_prompt(
     prev_model, prev_expr, prev_speed = m["model_used"], m["expressivity"], m["speed"]
     prev_duration_sec = page.duration_sec
 
-    voice_id = req.voice_id or (meta.voice_id if meta else None) or "flux-haley-en"
+    voice_id = req.voice_id or (meta.voice_id if meta else None) or deepgram_service.DEFAULT_FLUX_VOICE
     expressivity = req.expressivity if req.expressivity is not None else prev_expr
     speed = req.speed if req.speed is not None else prev_speed
 
     pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
-    page_jpeg = pdf_service.render_page_jpeg(pdf_path, page_number, max_long_side=1024, quality=78)
+    _, _, is_spread = pdf_service.get_page_layout_info(pdf_path, page_number)
+    page_jpeg = pdf_service.render_page_jpeg(pdf_path, page_number, max_long_side=1152, quality=80)
     work_dir = storage_service.get_project_work_dir(current_user.id, project.id)
+    doc_profile = storage_service.load_doc_profile(current_user.id, project.id)
+    custom_brief = (doc_profile or {}).get("custom_brief") or None
 
     script, _, result_status, model_used, _ = await gemini_service.prepare_page_narration(
         api_key=gemini_key,
@@ -973,6 +1122,10 @@ async def regenerate_page_from_prompt(
         total_pages=page_count,
         doc_title=project.title,
         content_type="auto",
+        doc_profile=doc_profile,
+        custom_brief=custom_brief,
+        is_double_spread=is_spread,
+        detail_level=req.detail_level or "moderate",
     )
     page.narration_script = script
     page.status = result_status
@@ -1093,7 +1246,7 @@ def toggle_skip_page(
             skip_reason=skip_reason,
             dg_breaks_applied=m["dg_breaks_applied"],
         ),
-        voice_id=meta.voice_id if meta else "flux-haley-en",
+        voice_id=meta.voice_id if meta else deepgram_service.DEFAULT_FLUX_VOICE,
     )
     db.commit()
 
@@ -1109,7 +1262,7 @@ def toggle_skip_page(
         skipped=req.skipped,
         skip_reason=skip_reason,
         last_prompt=meta.source_text if meta else None,
-        voice_id=(meta.voice_id if meta else None) or "flux-haley-en",
+        voice_id=(meta.voice_id if meta else None) or deepgram_service.DEFAULT_FLUX_VOICE,
         expressivity=m["expressivity"],
         speed=m["speed"],
         model_used=m["model_used"],
@@ -1356,7 +1509,7 @@ async def narrate_pdf_page(
         raise HTTPException(status_code=400, detail="Page has no text to narrate.")
 
     voice_id = req.voice_id or (meta.voice_id if meta else None) or (
-        "Kore" if provider == "gemini_tts" else "flux-haley-en"
+        "Kore" if provider == "gemini_tts" else deepgram_service.DEFAULT_FLUX_VOICE
     )
     usage_provider = "gemini" if provider == "gemini_tts" else "deepgram"
     usage_op = "pdf_narrate_gemini_tts" if provider == "gemini_tts" else "pdf_narrate_deepgram_flux"

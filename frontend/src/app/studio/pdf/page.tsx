@@ -23,21 +23,100 @@ import { useAuth } from "@/components/auth-provider";
 import {
   api,
   ApiError,
+  DocProfileSummaryOut,
+  DocTypeOption,
+  DetailLevelOption,
   PdfJobStatusOut,
   PdfProjectDetailOut,
   PdfProjectSummaryOut,
   PdfVoicesOut,
 } from "@/lib/api";
 
-type NarrationMode = "auto" | "exact" | "clean" | "manga";
+const DOC_STYLE_OPTIONS: { id: DocTypeOption; label: string }[] = [
+  { id: "auto", label: "Auto (Detect Document & Tone)" },
+  { id: "manga_comic", label: "Manga / Comic / Graphic Novel" },
+  { id: "fiction_storybook", label: "Fiction / Storybook / Novel" },
+  { id: "educational_textbook", label: "Educational / Textbook / Course" },
+  { id: "notes_study", label: "Personal Notes / Handwritten / Study" },
+  { id: "research_report", label: "Research Paper / Report / Article" },
+  { id: "business_slides", label: "Business Slides / Pitch Deck" },
+  { id: "qa_worksheet", label: "Q&A / Quiz / Flashcards" },
+  { id: "exact_verbatim", label: "Exact Word-for-Word" },
+  { id: "other_custom", label: "Other (Custom Description)" },
+];
 
-const EXPRESSIVITY_TICKS: { value: number; label: string }[] = [
+function formatProfilePill(prof: DocProfileSummaryOut | null | undefined): string | null {
+  if (!prof) return null;
+  const typeLabelMap: Record<string, string> = {
+    manga_comic: "Manga / Comic",
+    fiction_storybook: "Storybook",
+    educational_textbook: "Educational",
+    notes_study: "Study Notes",
+    research_report: "Research Report",
+    business_slides: "Slides",
+    qa_worksheet: "Q&A",
+    exact_verbatim: "Exact",
+    other_custom: "Custom",
+    mixed_other: "Adaptive",
+  };
+  const typeLabel = typeLabelMap[prof.doc_type] || prof.doc_type;
+  const prefix = prof.source === "auto_ai" || prof.source === "heuristic_fallback" ? "Auto → " : "";
+  const toneLabel = prof.tone.replace(/_/g, " ");
+  return `${prefix}${typeLabel} • ${toneLabel} • ${prof.reading_order.toUpperCase()}`;
+}
+
+const EXPRESSIVITY_TICKS: { value: number | null; label: string }[] = [
+  { value: null, label: "Auto (Calm / Natural)" },
   { value: -2, label: "-2 Calm" },
   { value: -1, label: "-1 Soft" },
   { value: 0, label: "0 Natural" },
   { value: 1, label: "+1 Lively" },
   { value: 2, label: "+2 Animated" },
 ];
+
+const DETAIL_LEVEL_OPTIONS: { value: DetailLevelOption; label: string; description: string }[] = [
+  {
+    value: "concise",
+    label: "Concise",
+    description: "Only the essential points and key moments—fast and direct.",
+  },
+  {
+    value: "moderate",
+    label: "Moderate",
+    description: "Balanced coverage in a natural medium-length flow.",
+  },
+  {
+    value: "descriptive",
+    label: "Descriptive",
+    description: "Full detail, context, and visual explanation—use Skip Pages to omit filler.",
+  },
+];
+
+const SPEED_OPTIONS: number[] = [0.8, 0.85, 0.9, 0.95, 1.0, 1.1];
+
+function countSkippedInRange(raw: string, start: number, end: number): number {
+  const trimmed = raw.trim();
+  if (!trimmed) return 0;
+  const set = new Set<number>();
+  for (const token of trimmed.split(",")) {
+    const part = token.trim();
+    if (!part) continue;
+    if (part.includes("-")) {
+      const [aStr, bStr] = part.split("-");
+      const a = Number(aStr?.trim());
+      const b = Number(bStr?.trim());
+      if (Number.isInteger(a) && Number.isInteger(b) && a >= 1 && b >= a) {
+        for (let p = a; p <= b; p++) {
+          if (p >= start && p <= end) set.add(p);
+        }
+      }
+    } else {
+      const p = Number(part);
+      if (Number.isInteger(p) && p >= start && p <= end) set.add(p);
+    }
+  }
+  return set.size;
+}
 
 function formatDuration(sec: number | null | undefined): string {
   if (!sec || !Number.isFinite(sec)) return "0:00";
@@ -67,9 +146,13 @@ export default function PdfStudioPage() {
   // Setup controls
   const [startPage, setStartPage] = useState<number>(1);
   const [endPage, setEndPage] = useState<number>(1);
-  const [mode, setMode] = useState<NarrationMode>("auto");
-  const [voiceId, setVoiceId] = useState<string>("flux-haley-en");
-  const [expressivity, setExpressivity] = useState<number>(2);
+  const [skipPages, setSkipPages] = useState<string>("");
+  const [docType, setDocType] = useState<DocTypeOption>("auto");
+  const [detailLevel, setDetailLevel] = useState<DetailLevelOption>("moderate");
+  const [customBrief, setCustomBrief] = useState<string>("");
+  const [voiceId, setVoiceId] = useState<string>("flux-cliff-en");
+  const [speed, setSpeed] = useState<number>(1.0);
+  const [expressivity, setExpressivity] = useState<number | null>(0);
   const [videoVersion, setVideoVersion] = useState<number>(() => Date.now());
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const generatingLockRef = useRef<boolean>(false);
@@ -223,6 +306,10 @@ export default function PdfStudioPage() {
 
   async function handleGenerateVideo(forceRegenerate = false) {
     if (!activeProject || generatingLockRef.current || isRunning) return;
+    if (docType === "other_custom" && !customBrief.trim()) {
+      setErrorMsg("Please describe the document in the Custom Description field, or choose Auto.");
+      return;
+    }
     generatingLockRef.current = true;
     setErrorMsg(null);
     const s = Math.max(1, Math.min(activeProject.page_count, startPage));
@@ -233,8 +320,11 @@ export default function PdfStudioPage() {
         end_page: e,
         voice_id: voiceId,
         expressivity,
-        speed: 1.0,
-        mode,
+        speed,
+        doc_type: docType,
+        detail_level: detailLevel,
+        skip_pages: skipPages.trim() || undefined,
+        custom_brief: docType === "other_custom" ? customBrief.trim() : undefined,
         force_regenerate: forceRegenerate,
       });
       setJobStatus(st);
@@ -260,6 +350,7 @@ export default function PdfStudioPage() {
 
   const isRunning = jobStatus?.state === "running";
   const videoReady = Boolean(jobStatus?.video_ready);
+  const profilePill = formatProfilePill(jobStatus?.doc_profile);
 
   return (
     <AppShell>
@@ -297,25 +388,32 @@ export default function PdfStudioPage() {
           </div>
 
           {activeProject && jobStatus && (
-            <span
-              className={`px-2.5 py-1 rounded text-[11px] font-mono border ${
-                jobStatus.state === "running"
-                  ? "bg-sky-950/60 text-sky-300 border-sky-700/70"
+            <div className="flex items-center gap-2 flex-wrap">
+              {profilePill && (
+                <span className="px-2.5 py-1 rounded text-[11px] font-mono bg-slate-900 text-slate-300 border border-slate-700 capitalize">
+                  {profilePill}
+                </span>
+              )}
+              <span
+                className={`px-2.5 py-1 rounded text-[11px] font-mono border ${
+                  jobStatus.state === "running"
+                    ? "bg-sky-950/60 text-sky-300 border-sky-700/70"
+                    : jobStatus.video_stale
+                    ? "bg-amber-950/50 text-amber-300 border-amber-700/60"
+                    : jobStatus.video_ready
+                    ? "bg-emerald-950/50 text-emerald-300 border-emerald-700/60"
+                    : "bg-slate-800 text-slate-300 border-slate-700"
+                }`}
+              >
+                {jobStatus.state === "running"
+                  ? `GENERATING ${jobStatus.percent}%`
                   : jobStatus.video_stale
-                  ? "bg-amber-950/50 text-amber-300 border-amber-700/60"
+                  ? "REBUILD PENDING"
                   : jobStatus.video_ready
-                  ? "bg-emerald-950/50 text-emerald-300 border-emerald-700/60"
-                  : "bg-slate-800 text-slate-300 border-slate-700"
-              }`}
-            >
-              {jobStatus.state === "running"
-                ? `GENERATING ${jobStatus.percent}%`
-                : jobStatus.video_stale
-                ? "REBUILD PENDING"
-                : jobStatus.video_ready
-                ? `VIDEO READY (${formatDuration(jobStatus.video_duration_sec)})`
-                : "READY"}
-            </span>
+                  ? `VIDEO READY (${formatDuration(jobStatus.video_duration_sec)})`
+                  : "READY"}
+              </span>
+            </div>
           )}
         </div>
 
@@ -464,7 +562,7 @@ export default function PdfStudioPage() {
             <div className="border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-4">
               <div className="text-xs font-mono font-semibold text-emerald-400">VIDEO GENERATION SETUP</div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-3 gap-2.5">
                 <div>
                   <label className="block text-[10px] font-mono text-slate-400 mb-1">From Page</label>
                   <input
@@ -489,50 +587,128 @@ export default function PdfStudioPage() {
                     className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
                   />
                 </div>
+                <div>
+                  <label className="block text-[10px] font-mono text-slate-400 mb-1">Skip Pages</label>
+                  <input
+                    type="text"
+                    disabled={isRunning}
+                    value={skipPages}
+                    onChange={(e) => setSkipPages(e.target.value)}
+                    placeholder="e.g., 3, 5, 12-14"
+                    className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+              {skipPages.trim() && (
+                <p className="text-[10px] font-mono text-slate-400 -mt-2">
+                  {countSkippedInRange(skipPages, startPage, endPage)} page(s) in range will be skipped before generation.
+                </p>
+              )}
+
+              <div>
+                <label className="block text-[10px] font-mono text-slate-400 mb-1">Detail Level</label>
+                <div className="grid grid-cols-3 gap-1">
+                  {DETAIL_LEVEL_OPTIONS.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      title={opt.description}
+                      disabled={isRunning}
+                      onClick={() => setDetailLevel(opt.value)}
+                      className={`py-1.5 rounded text-[11px] font-mono border transition ${
+                        detailLevel === opt.value
+                          ? "border-emerald-500 bg-emerald-600/20 text-emerald-200 font-semibold"
+                          : "border-slate-800 bg-[#0b0f17] text-slate-400 hover:text-slate-200"
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+                <p className="text-[11px] text-slate-400 mt-1.5">
+                  {DETAIL_LEVEL_OPTIONS.find((o) => o.value === detailLevel)?.description}
+                </p>
               </div>
 
               <div>
-                <label className="block text-[10px] font-mono text-slate-400 mb-1">Reading Mode</label>
+                <label className="block text-[10px] font-mono text-slate-400 mb-1">Document Style</label>
                 <select
                   disabled={isRunning}
-                  value={mode}
-                  onChange={(e) => setMode(e.target.value as NarrationMode)}
+                  value={docType}
+                  onChange={(e) => setDocType(e.target.value as DocTypeOption)}
                   className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
                 >
-                  <option value="auto">Auto (Clean text or Gemini Vision)</option>
-                  <option value="exact">Exact (Word-for-word Q&amp;A / Reports)</option>
-                  <option value="clean">Clean (Audiobook flow)</option>
-                  <option value="manga">Manga / Scan (Gemini Vision)</option>
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-mono text-slate-400 mb-1">Deepgram Flux Voice</label>
-                <select
-                  disabled={isRunning}
-                  value={voiceId}
-                  onChange={(e) => setVoiceId(e.target.value)}
-                  className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
-                >
-                  {deepgramVoices.map((v) => (
-                    <option key={v.id} value={v.id}>
-                      {v.name} — {v.trait}
+                  {DOC_STYLE_OPTIONS.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      {opt.label}
                     </option>
                   ))}
                 </select>
+              </div>
+
+              {docType === "other_custom" && (
+                <div>
+                  <label className="block text-[10px] font-mono text-slate-400 mb-1">
+                    Custom Description ({customBrief.length}/500)
+                  </label>
+                  <textarea
+                    rows={3}
+                    maxLength={500}
+                    disabled={isRunning}
+                    value={customBrief}
+                    onChange={(e) => setCustomBrief(e.target.value)}
+                    placeholder="Briefly describe what this document is and how you want it narrated (e.g., 'Medical revision notes — calm teacher tone, explain terms, skip headers')."
+                    className="w-full p-2.5 rounded-md bg-[#0b0f17] border border-slate-700 focus:border-emerald-500 focus:outline-none text-xs text-slate-100 resize-none"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-3 gap-2">
+                <div className="col-span-2">
+                  <label className="block text-[10px] font-mono text-slate-400 mb-1">Deepgram Flux Voice</label>
+                  <select
+                    disabled={isRunning}
+                    value={voiceId}
+                    onChange={(e) => setVoiceId(e.target.value)}
+                    className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                  >
+                    {deepgramVoices.map((v) => (
+                      <option key={v.id} value={v.id}>
+                        {v.name} — {v.trait}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-[10px] font-mono text-slate-400 mb-1">Speed</label>
+                  <select
+                    disabled={isRunning}
+                    value={speed}
+                    onChange={(e) => setSpeed(Number(e.target.value))}
+                    className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500"
+                  >
+                    {SPEED_OPTIONS.map((sp) => (
+                      <option key={sp} value={sp}>
+                        {sp.toFixed(2)}x
+                      </option>
+                    ))}
+                  </select>
+                </div>
               </div>
 
               <div>
                 <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 mb-1">
                   <span>Expressivity</span>
                   <span className="text-sky-300">
-                    {EXPRESSIVITY_TICKS.find((t) => t.value === expressivity)?.label}
+                    {expressivity === null
+                      ? "Auto (Calm / Natural)"
+                      : EXPRESSIVITY_TICKS.find((t) => t.value === expressivity)?.label}
                   </span>
                 </div>
-                <div className="grid grid-cols-5 gap-1">
+                <div className="grid grid-cols-3 gap-1">
                   {EXPRESSIVITY_TICKS.map((tick) => (
                     <button
-                      key={tick.value}
+                      key={String(tick.value)}
                       type="button"
                       disabled={isRunning}
                       onClick={() => setExpressivity(tick.value)}
@@ -547,6 +723,12 @@ export default function PdfStudioPage() {
                   ))}
                 </div>
               </div>
+
+              {jobStatus?.doc_profile?.language_note && (
+                <div className="text-[11px] text-sky-200 bg-sky-950/35 border border-sky-800/60 rounded px-2.5 py-1.5">
+                  {jobStatus.doc_profile.language_note}
+                </div>
+              )}
 
               {/* Compact Progress Bar inside card */}
               {isRunning && jobStatus && (

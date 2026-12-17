@@ -142,6 +142,30 @@ export interface PdfPageStatusOut {
   message?: string | null;
 }
 
+export type DocTypeOption =
+  | "auto"
+  | "manga_comic"
+  | "fiction_storybook"
+  | "educational_textbook"
+  | "notes_study"
+  | "research_report"
+  | "business_slides"
+  | "qa_worksheet"
+  | "exact_verbatim"
+  | "other_custom";
+
+export interface DocProfileSummaryOut {
+  doc_type: string;
+  tone: string;
+  reading_order: string;
+  suggested_expressivity: number;
+  language_hint: string;
+  source: string;
+  language_note?: string | null;
+}
+
+export type DetailLevelOption = "concise" | "moderate" | "descriptive";
+
 export interface PdfJobStatusOut {
   project_id: string;
   state: "idle" | "running" | "completed" | "failed";
@@ -157,6 +181,7 @@ export interface PdfJobStatusOut {
   video_duration_sec: number | null;
   video_updated_at: string | null;
   error: string | null;
+  doc_profile?: DocProfileSummaryOut | null;
   pages: PdfPageStatusOut[];
 }
 
@@ -345,9 +370,13 @@ export const api = {
       start_page?: number;
       end_page?: number;
       voice_id?: string;
-      expressivity?: number;
+      expressivity?: number | null;
       speed?: number;
       mode?: "auto" | "exact" | "clean" | "manga";
+      doc_type?: DocTypeOption;
+      detail_level?: DetailLevelOption;
+      skip_pages?: string;
+      custom_brief?: string;
       force_regenerate?: boolean;
     }
   ) =>
@@ -367,6 +396,7 @@ export const api = {
       voice_id?: string;
       expressivity?: number;
       speed?: number;
+      detail_level?: DetailLevelOption;
     }
   ) =>
     request<PdfPageStatusOut>(`/api/pdf/projects/${projectId}/pages/${pageNumber}/regenerate`, {

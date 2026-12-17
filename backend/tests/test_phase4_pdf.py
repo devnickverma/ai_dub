@@ -654,7 +654,7 @@ def test_three_stage_parallel_order_partial_failure_and_sdk_config(pdf_ctx, monk
 
     r_gen = client.post(
         f"/api/pdf/projects/{pid}/generate",
-        json={"start_page": 1, "end_page": 3, "force_regenerate": True},
+        json={"start_page": 1, "end_page": 3, "doc_type": "manga_comic", "force_regenerate": True},
     )
     assert r_gen.status_code == 202
 
@@ -697,8 +697,8 @@ def test_deepgram_pause_validator_and_true_skip_concat(pdf_ctx, monkeypatch):
 
     # 1. Deepgram pause validator checks
     raw = (
-        "Hello {pause:{duration_ms:700}} world {pause:{duration_ms:750}} next "
-        "\\{pause:1.0s\\} {pause:{duration_ms:600}} end <short pause>."
+        "Hello. {pause:{duration_ms:700}} World! {pause:{duration_ms:750}} Next. "
+        "\\{pause:1.0s\\} {pause:{duration_ms:600}} End <short pause>."
     )
     norm = deepgram_service.normalize_flux_pauses(raw)
     assert "{pause:{duration_ms:700}}" in norm
@@ -742,7 +742,7 @@ def test_deepgram_pause_validator_and_true_skip_concat(pdf_ctx, monkeypatch):
     asyncio.run(
         deepgram_service.synthesize_deepgram_flux_detailed(
             "dg_test",
-            "Wait {pause:{duration_ms:700}} what?!",
+            "Wait! {pause:{duration_ms:700}} What?!",
             speed=1.3,
             expressivity=2,
             page_number=1,
@@ -792,7 +792,7 @@ def test_deepgram_pause_validator_and_true_skip_concat(pdf_ctx, monkeypatch):
 
     r_gen = client.post(
         f"/api/pdf/projects/{pid}/generate",
-        json={"start_page": 1, "end_page": 5, "force_regenerate": True},
+        json={"start_page": 1, "end_page": 5, "doc_type": "manga_comic", "force_regenerate": True},
     )
     assert r_gen.status_code == 202
 
@@ -821,3 +821,231 @@ def test_deepgram_pause_validator_and_true_skip_concat(pdf_ctx, monkeypatch):
     assert body3["skipped"] is False
     assert body3["duration_sec"] > 0
     assert "Regenerated:" in (body3["message"] or "")
+
+
+def test_stage0_doc_profiler_universal_prompts_and_guards(pdf_ctx, monkeypatch):
+    import asyncio
+    import time
+    from app.services import storage_service
+
+    # 1. Plain key/value parser check
+    parsed = gemini_service.parse_doc_profile_response(
+        "DOC_TYPE: manga_comic\n"
+        "TONE: dramatic_cinematic\n"
+        "READING_ORDER: rtl\n"
+        "SUGGESTED_EXPRESSIVITY: 2\n"
+        "LANGUAGE_HINT: ja\n"
+        "KNOWN_NAMES: Tanjiro, Nezuko\n"
+        "DOCUMENT_SUMMARY: Action manga in snowy mountains.\n"
+        "NARRATION_RULES: Read RTL with vivid action and emotion.",
+        sample_pages=[1, 2],
+        doc_title="Demon Slayer",
+    )
+    assert parsed["doc_type"] == "manga_comic"
+    assert parsed["reading_order"] == "rtl"
+    assert parsed["suggested_expressivity"] == 2
+    assert parsed["language_hint"] == "ja"
+    assert "Tanjiro" in parsed["known_names"]
+
+    # 2. Distinct prompt checks across all document types + non-English rule
+    captured_prompts = []
+
+    async def capture_prompt_genai(client_arg, model_name, contents, thinking_level):
+        txt = contents[0] if isinstance(contents, list) else contents
+        captured_prompts.append(txt)
+        return "Sample narration output."
+
+    monkeypatch.setattr(gemini_service, "_call_genai_async", capture_prompt_genai)
+
+    async def run_prompt_checks():
+        for dtype, expected_phrase in [
+            ("manga_comic", "CINEMATIC MANGA / COMIC STORYTELLER"),
+            ("research_report", "ANALYTICAL RESEARCH NARRATOR"),
+            ("educational_textbook", "CLEAR EDUCATIONAL TEACHER"),
+            ("qa_worksheet", "{pause:{duration_ms:1000}}"),
+            ("exact_verbatim", "EXACT VERBATIM"),
+            ("other_custom", "Podcast teaser for students"),
+        ]:
+            captured_prompts.clear()
+            prof = {
+                "doc_type": dtype,
+                "tone": "test_tone",
+                "reading_order": "rtl" if dtype == "manga_comic" else "ltr",
+                "suggested_expressivity": 1,
+                "language_hint": "ja" if dtype == "manga_comic" else "en",
+                "known_names": "Tanjiro",
+                "document_summary": "Summary.",
+                "narration_rules": "Podcast teaser for students" if dtype == "other_custom" else "Rules.",
+            }
+            await gemini_service.prepare_page_narration(
+                api_key="AIzaTest",
+                raw_text="Some page text content over twenty five chars.",
+                page_image_bytes=b"\xff\xd8\xff\xd9",
+                doc_profile=prof,
+                custom_brief="Podcast teaser for students" if dtype == "other_custom" else None,
+                page_number=2,
+                total_pages=5,
+            )
+            assert expected_phrase in captured_prompts[0]
+            if dtype == "manga_comic":
+                assert "right-to-left" in captured_prompts[0]
+                assert "SKIP_PAGE" in captured_prompts[0]
+                assert "ENGLISH" in captured_prompts[0]
+
+    asyncio.run(run_prompt_checks())
+
+    # 3. API checks: other_custom blank brief -> 400; Stage 0 failure -> heuristic_fallback;
+    #    all-pages-skipped guard -> valid final.mp4; expressivity=None uses profile, explicit overrides.
+    client, _, _ = pdf_ctx
+    gemini_service.clear_model_cooldowns()
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"username": "prof_user", "email": "prof@example.com", "password": "password123"},
+    )
+    uid = r_reg.json()["id"]
+    client.put("/api/integrations", json={"gemini_api_key": "AIzaProfKey1234", "deepgram_api_key": "dg_prof_1234"})
+
+    doc = pymupdf.open()
+    p1 = doc.new_page()
+    p1.insert_text((72, 72), "Copyright 2025 Test Publisher. All rights reserved. ISBN 123-456.")
+    p2 = doc.new_page()
+    p2.insert_text((72, 72), "Chapter 1: Abstract and Methodology of Neural Audio.")
+    r_up = client.post(
+        "/api/pdf/projects",
+        data={"title": "Profiler Test"},
+        files={"file": ("prof.pdf", doc.tobytes(), "application/pdf")},
+    )
+    pid = r_up.json()["id"]
+
+    # Blank custom_brief with other_custom -> 400
+    r_bad_custom = client.post(
+        f"/api/pdf/projects/{pid}/generate",
+        json={"doc_type": "other_custom", "custom_brief": "   "},
+    )
+    assert r_bad_custom.status_code == 400
+
+    # Stage 0 fails -> heuristic_fallback + all-pages-skipped guard + expressivity=None
+    async def fail_profile_only(client_arg, model_name, contents, thinking_level):
+        txt = contents[0] if isinstance(contents, list) else contents
+        if "Allowed DOC_TYPE values" in txt:
+            raise RuntimeError("503 UNAVAILABLE")
+        return "SKIP_PAGE"
+
+    monkeypatch.setattr(gemini_service, "_call_genai_async", fail_profile_only)
+    seen_expr = []
+    valid_wav = _make_dummy_wav(0.25, 24000)
+
+    async def fake_dg(api_key, script, voice_id="flux-haley-en", speed=1.0, expressivity=None, page_number=1):
+        seen_expr.append(expressivity)
+        return valid_wav, 0.25, {"dg-breaks-applied": "0"}
+
+    monkeypatch.setattr(deepgram_service, "synthesize_deepgram_flux_detailed", fake_dg)
+
+    r_gen = client.post(
+        f"/api/pdf/projects/{pid}/generate",
+        json={"start_page": 1, "end_page": 2, "doc_type": "auto", "expressivity": None, "force_regenerate": True},
+    )
+    assert r_gen.status_code == 202
+
+    st = None
+    for _ in range(80):
+        st = client.get(f"/api/pdf/projects/{pid}/status").json()
+        if st["state"] in ("completed", "failed"):
+            break
+        time.sleep(0.2)
+
+    assert st is not None and st["state"] == "completed"
+    assert st["video_ready"] is True
+    assert st["doc_profile"] is not None
+    assert st["doc_profile"]["source"] == "heuristic_fallback"
+    assert storage_service.get_doc_profile_path(uid, pid).is_file()
+    # All-pages-skipped guard unskipped page 1 with bridge text and used suggested_expressivity
+    assert seen_expr[0] == st["doc_profile"]["suggested_expressivity"]
+
+    # Explicit expressivity=-2 overrides suggested_expressivity
+    seen_expr.clear()
+    r_gen2 = client.post(
+        f"/api/pdf/projects/{pid}/generate",
+        json={"start_page": 1, "end_page": 2, "doc_type": "auto", "expressivity": -2, "force_regenerate": True},
+    )
+    assert r_gen2.status_code == 202
+    for _ in range(80):
+        st2 = client.get(f"/api/pdf/projects/{pid}/status").json()
+        if st2["state"] in ("completed", "failed"):
+            break
+        time.sleep(0.2)
+    assert -2 in seen_expr
+
+
+def test_calm_defaults_skip_pages_detail_level_and_grounding(monkeypatch):
+    import asyncio
+    from fastapi import HTTPException
+    from app.api.pdf import parse_skip_pages
+    from app.schemas.pdf import GenerateVideoRequest
+
+    # 1. Calm voice & speed defaults; flux-haley-en removed from curated list
+    voice_ids = [v["id"] for v in deepgram_service.DEEPGRAM_FLUX_VOICES]
+    assert voice_ids[0] == "flux-cliff-en"
+    assert "flux-sean-en" in voice_ids
+    assert "flux-haley-en" not in voice_ids
+
+    req_default = GenerateVideoRequest()
+    assert req_default.voice_id == "flux-cliff-en"
+    assert req_default.speed == 1.0
+    assert req_default.expressivity == 0
+    assert req_default.detail_level == "moderate"
+
+    # Pause sanitizer: drops comma/mid-clause pauses and caps at 4 per page
+    raw_pauses = (
+        "Now, {pause:{duration_ms:700}} Tanjiro walks out. {pause:{duration_ms:800}} "
+        "It is cold {pause:{duration_ms:600}} here. {pause:{duration_ms:700}} "
+        "Two. {pause:{duration_ms:700}} Three. {pause:{duration_ms:700}} "
+        "Four. {pause:{duration_ms:700}} Five. {pause:{duration_ms:700}} Six."
+    )
+    sanitized = deepgram_service.normalize_flux_pauses(raw_pauses)
+    assert "Now, Tanjiro" in sanitized
+    assert "cold here." in sanitized
+    assert sanitized.count("{pause:{duration_ms:") == 4
+
+    # 2. skip_pages parsing & validation
+    assert parse_skip_pages("3, 5-6, 99", 1, 10) == {3, 5, 6}
+    assert parse_skip_pages(None, 1, 5) == set()
+    try:
+        parse_skip_pages("1-3", 1, 3)
+        assert False, "Expected HTTPException when all pages skipped"
+    except HTTPException as exc:
+        assert exc.status_code == 400
+
+    try:
+        parse_skip_pages("abc", 1, 5)
+        assert False, "Expected HTTPException on malformed skip_pages"
+    except HTTPException as exc:
+        assert exc.status_code == 400
+
+    # 3. detail_level & strict visual grounding rule in prepare_page_narration
+    captured_prompts: list[str] = []
+
+    async def fake_fallback(api_key, contents, **kwargs):
+        prompt_str = contents[0] if isinstance(contents, list) else contents
+        captured_prompts.append(prompt_str)
+        return "Two figures appear near the house.", "gemini-3.5-flash-lite", []
+
+    monkeypatch.setattr(gemini_service, "generate_with_fallback", fake_fallback)
+
+    for lvl, expected_marker in [
+        ("concise", "DETAIL LEVEL — CONCISE"),
+        ("moderate", "DETAIL LEVEL — MODERATE"),
+        ("descriptive", "DETAIL LEVEL — DESCRIPTIVE"),
+    ]:
+        asyncio.run(
+            gemini_service.prepare_page_narration(
+                api_key="fake",
+                raw_text="",
+                mode="manga",
+                page_image_bytes=b"\xff\xd8\xff\xe0dummy",
+                detail_level=lvl,  # type: ignore[arg-type]
+            )
+        )
+        assert expected_marker in captured_prompts[-1]
+        assert "STRICT VISUAL GROUNDING" in captured_prompts[-1]
+        assert "NEVER assume or invent character names OR relationships" in captured_prompts[-1]

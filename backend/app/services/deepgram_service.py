@@ -14,22 +14,25 @@ from app.services.gemini_service import compute_wav_duration, ensure_wav_bytes
 DEEPGRAM_FLUX_URL = "https://api.deepgram.com/v2/speak"
 MAX_CHUNK_CHARS = 1900
 MAX_PAUSES_PER_CHUNK = 8
+MAX_PAUSES_PER_PAGE = 4
 
-# Expressive storytelling voices highlighted at top
+DEFAULT_FLUX_VOICE = "flux-cliff-en"
+DEFAULT_FLUX_SPEED = 1.0
+
+# Calm, humanoid storytelling voices ordered by natural clarity
 DEEPGRAM_FLUX_VOICES: list[dict[str, str]] = [
-    {"id": "flux-haley-en", "name": "Haley (Storyteller)", "trait": "US Female • Expressive, warm & lively"},
-    {"id": "flux-sienna-en", "name": "Sienna (Storyteller)", "trait": "US Female • Dynamic, bright & clear"},
-    {"id": "flux-marcus-en", "name": "Marcus (Narrator)", "trait": "US Male • Confident, dramatic & rich"},
-    {"id": "flux-priya-en", "name": "Priya (Storyteller)", "trait": "IN Female • Bright, expressive & animated"},
-    {"id": "flux-jordan-en", "name": "Jordan", "trait": "US Neutral • Balanced narrator"},
-    {"id": "flux-warren-en", "name": "Warren", "trait": "US Male • Deep, steady"},
-    {"id": "flux-claire-en", "name": "Claire", "trait": "UK Female • Crisp, articulate"},
-    {"id": "flux-ross-en", "name": "Ross", "trait": "US Male • Friendly, natural"},
-    {"id": "flux-alexis-en", "name": "Alexis", "trait": "US Female • Bright, engaging"},
-    {"id": "flux-hannah-en", "name": "Hannah", "trait": "US Female • Gentle, storytelling"},
-    {"id": "flux-naveen-en", "name": "Naveen", "trait": "IN Male • Clear, engaging"},
-    {"id": "flux-deepak-en", "name": "Deepak", "trait": "IN Male • Calm, measured"},
-    {"id": "flux-meena-en", "name": "Meena", "trait": "IN Female • Warm, storytelling"},
+    {"id": "flux-cliff-en", "name": "Cliff — American Male", "trait": "Deep & confident (Default)"},
+    {"id": "flux-tanner-en", "name": "Tanner — British Male", "trait": "Calm & confident"},
+    {"id": "flux-wade-en", "name": "Wade — American Male", "trait": "Warm & friendly"},
+    {"id": "flux-wes-en", "name": "Wes — American Male", "trait": "Thoughtful & engaging"},
+    {"id": "flux-naveen-en", "name": "Naveen — Indian Male", "trait": "Calm & professional"},
+    {"id": "flux-sean-en", "name": "Sean — British Male", "trait": "Friendly & calming narrator"},
+    {"id": "flux-conor-en", "name": "Conor — Irish Male", "trait": "Confident & deep"},
+    {"id": "flux-elise-en", "name": "Elise — American Female", "trait": "Clear & calm"},
+    {"id": "flux-kelsey-en", "name": "Kelsey — American Female", "trait": "Calm & empathetic"},
+    {"id": "flux-priya-en", "name": "Priya — Indian Female", "trait": "Reassuring & calm"},
+    {"id": "flux-meena-en", "name": "Meena — Indian Female", "trait": "Warm & reassuring"},
+    {"id": "flux-sharon-en", "name": "Sharon — Australian Female", "trait": "Formal & calm"},
 ]
 
 _PAUSE_PATTERN = re.compile(
@@ -68,10 +71,11 @@ def normalize_flux_pauses(text: str) -> str:
     cleaned = _PAUSE_PATTERN.sub(_replace_pause, cleaned)
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
 
-    # Collapse adjacent pauses (keep the longer pause when consecutive without spoken text)
+    # Collapse adjacent pauses, drop comma/mid-clause pauses, and cap at MAX_PAUSES_PER_PAGE
     parts = re.split(r"(\{pause:\{duration_ms:\d+\}\})", cleaned)
     out_tokens: list[str] = []
     last_was_pause = False
+    kept_pauses = 0
     for part in parts:
         tok = part.strip()
         if not tok:
@@ -86,8 +90,15 @@ def normalize_flux_pauses(text: str) -> str:
                 cur_ms = int(re.search(r"(\d+)", tok).group(1))  # type: ignore[union-attr]
                 out_tokens[-1] = f"{{pause:{{duration_ms:{max(prev_ms, cur_ms)}}}}}"
             else:
+                prev_text = out_tokens[-1].rstrip()
+                # Drop pauses placed immediately after commas or mid-clause (non-sentence-ending)
+                if not prev_text or not re.search(r"[.!?][\"'”’\)]*$", prev_text):
+                    continue
+                if kept_pauses >= MAX_PAUSES_PER_PAGE:
+                    continue
                 out_tokens.append(tok)
                 last_was_pause = True
+                kept_pauses += 1
         else:
             out_tokens.append(tok)
             last_was_pause = False
@@ -269,8 +280,8 @@ async def _synthesize_single_chunk(
 async def synthesize_deepgram_flux_detailed(
     api_key: str,
     script: str,
-    voice_id: str = "flux-haley-en",
-    speed: float = 1.0,
+    voice_id: str = DEFAULT_FLUX_VOICE,
+    speed: float = DEFAULT_FLUX_SPEED,
     expressivity: Optional[int] = None,
     page_number: int = 1,
 ) -> tuple[bytes, float, dict[str, str]]:
@@ -281,7 +292,7 @@ async def synthesize_deepgram_flux_detailed(
         raise HTTPException(status_code=400, detail="Cannot synthesize empty narration script.")
 
     chunks = split_text_chunks(normalized, max_chars=MAX_CHUNK_CHARS)
-    selected_voice = voice_id.strip() or "flux-haley-en"
+    selected_voice = voice_id.strip() or DEFAULT_FLUX_VOICE
 
     wav_chunks: list[bytes] = []
     total_breaks = 0
@@ -329,8 +340,8 @@ async def synthesize_deepgram_flux_detailed(
 async def synthesize_deepgram_flux(
     api_key: str,
     script: str,
-    voice_id: str = "flux-haley-en",
-    speed: float = 1.0,
+    voice_id: str = DEFAULT_FLUX_VOICE,
+    speed: float = DEFAULT_FLUX_SPEED,
     expressivity: Optional[int] = None,
     page_number: int = 1,
 ) -> tuple[bytes, float]:
