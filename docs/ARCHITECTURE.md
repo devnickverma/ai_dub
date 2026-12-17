@@ -2,7 +2,7 @@
 
 This document defines the target architecture, security model, relational database schema, and API contracts for the **Multi-User Bring-Your-Own-Key (BYOK) AI Audio SaaS** pivot.
 
-> **Migration Note:** Existing `pipeline/`, `web/`, and `ai_dub_launcher.ipynb` files in the repository root remain untouched as the working **v2 Colab prototype baseline** while Phase 2+ SaaS implementation is built out.
+> **Legacy Archive:** The original v2 Colab-only prototype (`pipeline/`, `web/`, `ai_dub_launcher.ipynb`) is archived in `legacy-v2/`, while active SaaS development lives in `backend/` and `frontend/`.
 
 ---
 
@@ -40,7 +40,7 @@ flowchart LR
 
 ## 3. Relational Database Schema (Neon Serverless Postgres)
 
-Hosted on **Neon Serverless Postgres** (`console.neon.tech` — free tier: 1 GB Postgres storage/project, 100 CU-hours/month autoscaling up to 2 CU / 8 GB RAM with scale-to-zero after 5 min idle, 5 GB Object Storage/project, 5 GB egress/month).
+Hosted on **Neon Serverless Postgres** (`console.neon.tech`) using a single direct `DATABASE_URL` (free tier: 1 GB Postgres storage/project, 100 CU-hours/month autoscaling up to 2 CU / 8 GB RAM with scale-to-zero after 5 min idle, 5 GB Object Storage/project, 5 GB egress/month).
 
 ```mermaid
 erDiagram
