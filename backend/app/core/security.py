@@ -19,7 +19,7 @@ TOKEN_EXPIRE_HOURS = 24 * 7
 
 
 def _jwt_secret() -> str:
-    return os.environ.get("JWT_SECRET") or settings.JWT_SECRET
+    return os.environ.get("JWT_SECRET_KEY") or os.environ.get("JWT_SECRET") or settings.effective_jwt_secret
 
 
 def hash_password(password: str) -> str:

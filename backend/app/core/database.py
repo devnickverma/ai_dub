@@ -1,4 +1,4 @@
-"""SQLAlchemy 2.0 engine and session management (Neon PgBouncer safe)."""
+"""SQLAlchemy 2.0 engine and session management (direct Neon Postgres connection)."""
 
 from typing import Any, Generator
 
@@ -13,15 +13,6 @@ def create_db_engine(db_url: str | None = None):
     kwargs: dict[str, Any] = {"pool_pre_ping": True}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False}
-    else:
-        kwargs.update(
-            {
-                "pool_size": 5,
-                "max_overflow": 5,
-                "pool_recycle": 300,
-                "connect_args": {"prepare_threshold": 0},
-            }
-        )
     return create_engine(url, **kwargs)
 
 
