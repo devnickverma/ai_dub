@@ -64,6 +64,60 @@ export interface UsageSummaryOut {
   totals_by_provider: ProviderAggregateOut[];
 }
 
+export interface VoiceOptionOut {
+  id: string;
+  name: string;
+  trait: string;
+}
+
+export interface PdfVoicesOut {
+  preferred_tts_provider: string;
+  gemini_models: string[];
+  gemini_voices: VoiceOptionOut[];
+  deepgram_voices: VoiceOptionOut[];
+}
+
+export interface PdfProjectSummaryOut {
+  id: string;
+  title: string;
+  status: string;
+  page_count: number;
+  generated_pages_count: number;
+  created_at: string;
+}
+
+export interface PdfPageSummaryOut {
+  page_number: number;
+  status: string;
+  duration_sec: number | null;
+  has_audio: boolean;
+  has_script: boolean;
+}
+
+export interface PdfProjectDetailOut {
+  id: string;
+  title: string;
+  status: string;
+  page_count: number;
+  generated_pages_count: number;
+  created_at: string;
+  pages: PdfPageSummaryOut[];
+}
+
+export interface PdfPageOut {
+  project_id: string;
+  page_number: number;
+  page_count: number;
+  raw_text: string;
+  narration_script: string | null;
+  emotion_style: string | null;
+  voice_id: string | null;
+  audio_url: string | null;
+  duration_sec: number | null;
+  status: string;
+  cached: boolean;
+}
+
 export class ApiError extends Error {
   status: number;
   constructor(status: number, message: string) {
@@ -142,4 +196,85 @@ export const api = {
     }),
 
   getUsage: () => request<UsageSummaryOut>("/api/usage", { cache: "no-store" }),
+
+  getPdfVoices: () => request<PdfVoicesOut>("/api/pdf/voices", { cache: "no-store" }),
+
+  listPdfProjects: () => request<PdfProjectSummaryOut[]>("/api/pdf/projects", { cache: "no-store" }),
+
+  getPdfProject: (projectId: string) =>
+    request<PdfProjectDetailOut>(`/api/pdf/projects/${projectId}`, { cache: "no-store" }),
+
+  uploadPdfProject: async (file: File, title?: string): Promise<PdfProjectSummaryOut> => {
+    const form = new FormData();
+    form.append("file", file);
+    if (title && title.trim()) {
+      form.append("title", title.trim());
+    }
+    const res = await fetch("/api/pdf/projects", {
+      method: "POST",
+      credentials: "include",
+      body: form,
+    });
+    if (!res.ok) {
+      let detail = `Upload failed (${res.status})`;
+      try {
+        const data = await res.json();
+        if (typeof data?.detail === "string") detail = data.detail;
+      } catch {
+        // ignore
+      }
+      throw new ApiError(res.status, detail);
+    }
+    return (await res.json()) as PdfProjectSummaryOut;
+  },
+
+  deletePdfProject: (projectId: string) =>
+    request<{ deleted: boolean }>(`/api/pdf/projects/${projectId}`, { method: "DELETE" }),
+
+  getPdfPage: (projectId: string, pageNumber: number) =>
+    request<PdfPageOut>(`/api/pdf/projects/${projectId}/pages/${pageNumber}`, { cache: "no-store" }),
+
+  preparePdfPageScript: (
+    projectId: string,
+    pageNumber: number,
+    payload: { emotional_cues: boolean; tone_hint?: string }
+  ) =>
+    request<PdfPageOut>(`/api/pdf/projects/${projectId}/pages/${pageNumber}/script`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  updatePdfPageScript: (
+    projectId: string,
+    pageNumber: number,
+    payload: {
+      narration_script: string;
+      emotion_style?: string;
+      voice_id?: string;
+      invalidate_audio?: boolean;
+    }
+  ) =>
+    request<PdfPageOut>(`/api/pdf/projects/${projectId}/pages/${pageNumber}/script`, {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    }),
+
+  narratePdfPage: (
+    projectId: string,
+    pageNumber: number,
+    payload: {
+      provider?: "gemini_tts" | "deepgram_flux";
+      model?: string;
+      voice_id?: string;
+      emotion_style?: string;
+      speed?: number;
+      expressivity?: number;
+      emotional_cues?: boolean;
+      force_regenerate?: boolean;
+    }
+  ) =>
+    request<PdfPageOut>(`/api/pdf/projects/${projectId}/pages/${pageNumber}/narrate`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
 };

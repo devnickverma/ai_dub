@@ -29,6 +29,7 @@ Example Output/
 demo/
 .models/
 checkpoints/
+backend/storage/
 *.db
 *.sqlite*
 

@@ -93,7 +93,7 @@ export default function DashboardPage() {
             <div className="flex items-center justify-between">
               <span className="inline-flex items-center gap-2 text-xs font-mono text-emerald-400">
                 <BookOpen className="w-4 h-4" />
-                PDF NARRATION READER
+                {cloudAiReady ? "SPLIT-SCREEN PDF NARRATION READER — READY" : "PDF NARRATION READER"}
               </span>
               <ArrowRight className="w-4 h-4 text-slate-500 group-hover:text-emerald-400 transition" />
             </div>

@@ -29,6 +29,8 @@ class Settings(BaseSettings):
     MASTER_ENCRYPTION_KEY: str = ""
     CORS_ORIGINS: str = "http://localhost:3000"
     COOKIE_SECURE: bool = False
+    STORAGE_DIR: str = "storage"
+    MAX_PDF_UPLOAD_MB: int = 25
 
     @property
     def effective_database_url(self) -> str:
