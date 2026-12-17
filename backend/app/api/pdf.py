@@ -1,29 +1,136 @@
-"""Split-Screen PDF Narration Reader API endpoints."""
+"""Split-Screen PDF Narration & Video Pipeline API endpoints."""
 
-from typing import Optional
+import asyncio
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
+from fastapi.responses import FileResponse, Response
 from sqlalchemy.orm import Session
 
 from app.core.crypto import decrypt_secret
-from app.core.database import get_db
+from app.core.database import SessionLocal, get_db
 from app.core.security import get_current_user
 from app.models.entities import PdfPage, Project, ScriptSegment, UsageLog, User, UserIntegration
 from app.schemas.pdf import (
+    GenerateVideoRequest,
     NarratePageRequest,
+    PdfJobStatusOut,
     PdfPageOut,
+    PdfPageStatusOut,
     PdfPageSummaryOut,
     PdfProjectDetailOut,
     PdfProjectSummaryOut,
     PdfVoicesOut,
     PrepareScriptRequest,
+    RegeneratePageRequest,
+    ToggleSkipPageRequest,
     UpdateScriptRequest,
     VoiceOptionOut,
 )
-from app.services import deepgram_service, gemini_service, pdf_service, storage_service
+from app.services import deepgram_service, gemini_service, pdf_service, storage_service, video_service
 
 router = APIRouter(prefix="/api/pdf", tags=["pdf"])
+
+# In-memory background job state registry keyed by project_id
+_PROJECT_JOBS: dict[str, dict[str, Any]] = {}
+_BACKGROUND_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _open_bg_session(app_overrides: dict[Any, Any]) -> tuple[Session, Optional[Any]]:
+    """Open a SQLAlchemy session for background tasks, honoring FastAPI dependency overrides in tests."""
+    override = app_overrides.get(get_db)
+    if override is not None:
+        gen = override()
+        db = next(gen)
+        return db, gen
+    return SessionLocal(), None
+
+
+def _close_bg_session(db: Session, gen: Optional[Any]) -> None:
+    if gen is not None:
+        try:
+            next(gen)
+        except StopIteration:
+            pass
+    else:
+        db.close()
+
+
+def _get_job_state(project_id: str, page_count: int, user_id: str) -> dict[str, Any]:
+    state = _PROJECT_JOBS.get(project_id)
+    if state is None:
+        final_path = storage_service.get_final_video_path(user_id, project_id, must_exist=False)
+        video_ready = final_path.is_file()
+        state = {
+            "state": "completed" if video_ready else "idle",
+            "stage": "ready" if video_ready else "idle",
+            "current_page": 0,
+            "total_pages": page_count,
+            "start_page": 1,
+            "end_page": page_count,
+            "percent": 100 if video_ready else 0,
+            "model_used": None,
+            "video_stale": False,
+            "video_duration_sec": video_service.probe_media_duration(final_path) if video_ready else None,
+            "video_updated_at": datetime.fromtimestamp(final_path.stat().st_mtime, tz=timezone.utc)
+            if video_ready
+            else None,
+            "error": None,
+        }
+        _PROJECT_JOBS[project_id] = state
+    return state
+
+
+def _encode_page_meta(
+    model_used: Optional[str],
+    expressivity: int,
+    speed: float,
+    skipped: bool = False,
+    skip_reason: Optional[str] = None,
+    dg_breaks_applied: Optional[int] = None,
+) -> str:
+    return json.dumps(
+        {
+            "model_used": model_used,
+            "expressivity": expressivity,
+            "speed": speed,
+            "skipped": skipped,
+            "skip_reason": skip_reason,
+            "dg_breaks_applied": dg_breaks_applied,
+        },
+        separators=(",", ":"),
+    )
+
+
+def _decode_page_meta(seg: Optional[ScriptSegment]) -> dict[str, Any]:
+    default: dict[str, Any] = {
+        "model_used": None,
+        "expressivity": 0,
+        "speed": 1.0,
+        "skipped": False,
+        "skip_reason": None,
+        "dg_breaks_applied": None,
+    }
+    if seg is None or not seg.emotion_style:
+        return default
+    raw = seg.emotion_style.strip()
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            default["model_used"] = data.get("model_used")
+            default["expressivity"] = int(data.get("expressivity", 0))
+            default["speed"] = float(data.get("speed", 1.0))
+            default["skipped"] = bool(data.get("skipped", False))
+            default["skip_reason"] = data.get("skip_reason")
+            default["dg_breaks_applied"] = data.get("dg_breaks_applied")
+            return default
+        except Exception:
+            pass
+    return default
 
 
 def _get_user_pdf_project(db: Session, user: User, project_id: str) -> Project:
@@ -59,8 +166,9 @@ def _upsert_page_meta_segment(
     page_number: int,
     emotion_style: Optional[str] = None,
     voice_id: Optional[str] = None,
+    last_prompt: Optional[str] = None,
 ) -> ScriptSegment:
-    """Persist per-page emotion_style and voice_id in script_segments without altering Neon's 6-table schema."""
+    """Persist per-page metadata in script_segments without altering Neon's 6-table schema."""
     seg = _get_page_meta_segment(db, project_id, page_number)
     if seg is None:
         seg = ScriptSegment(
@@ -73,6 +181,8 @@ def _upsert_page_meta_segment(
         seg.emotion_style = emotion_style
     if voice_id is not None:
         seg.voice_id = voice_id
+    if last_prompt is not None:
+        seg.source_text = last_prompt
     return seg
 
 
@@ -86,12 +196,19 @@ def _to_page_out(
     page: PdfPage,
     meta: Optional[ScriptSegment],
     cached: bool = False,
+    model_used: Optional[str] = None,
+    fallback_attempts: Optional[list[dict[str, str]]] = None,
 ) -> PdfPageOut:
+    raw = page.raw_text or ""
+    image_based = pdf_service.is_page_image_based(raw)
+    meta_info = _decode_page_meta(meta)
     return PdfPageOut(
         project_id=project_id,
         page_number=page.page_number,
         page_count=page_count,
-        raw_text=page.raw_text or "",
+        raw_text=raw,
+        has_text=bool(raw.strip()),
+        is_image_based=image_based,
         narration_script=page.narration_script,
         emotion_style=meta.emotion_style if meta else None,
         voice_id=meta.voice_id if meta else None,
@@ -99,25 +216,33 @@ def _to_page_out(
         duration_sec=page.duration_sec,
         status=page.status,
         cached=cached,
+        model_used=model_used or meta_info["model_used"],
+        fallback_attempts=fallback_attempts or [],
     )
 
 
-def _get_or_extract_page(db: Session, user: User, project: Project, page_number: int) -> tuple[PdfPage, int]:
-    pdf_path = storage_service.get_pdf_path(user.id, project.id)
+def _get_or_extract_page(
+    db: Session,
+    user_id: str,
+    project_id: str,
+    page_number: int,
+    commit: bool = True,
+) -> tuple[PdfPage, int]:
+    pdf_path = storage_service.get_pdf_path(user_id, project_id)
     page_count = pdf_service.get_pdf_page_count(pdf_path)
     if page_number < 1 or page_number > page_count:
         raise HTTPException(status_code=404, detail=f"Page {page_number} out of range (1..{page_count}).")
 
     page = (
         db.query(PdfPage)
-        .filter(PdfPage.project_id == project.id, PdfPage.page_number == page_number)
+        .filter(PdfPage.project_id == project_id, PdfPage.page_number == page_number)
         .first()
     )
     if page is None or page.raw_text is None:
         raw_text, page_count, _ = pdf_service.extract_page_text(pdf_path, page_number)
         if page is None:
             page = PdfPage(
-                project_id=project.id,
+                project_id=project_id,
                 page_number=page_number,
                 raw_text=raw_text,
                 status="extracted",
@@ -127,12 +252,13 @@ def _get_or_extract_page(db: Session, user: User, project: Project, page_number:
             page.raw_text = raw_text
             if page.status == "pending":
                 page.status = "extracted"
-        db.commit()
-        db.refresh(page)
+        if commit:
+            db.commit()
+            db.refresh(page)
     return page, page_count
 
 
-def _log_usage(db: Session, user_id: str, provider: str, operation: str, units: float, status: str) -> None:
+def _add_usage_log(db: Session, user_id: str, provider: str, operation: str, units: float, status: str) -> None:
     db.add(
         UsageLog(
             user_id=user_id,
@@ -142,7 +268,406 @@ def _log_usage(db: Session, user_id: str, provider: str, operation: str, units: 
             status=status,
         )
     )
-    db.commit()
+
+
+def _build_status_out(db: Session, user: User, project: Project, page_count: int) -> PdfJobStatusOut:
+    state = _get_job_state(project.id, page_count, user.id)
+    final_path = storage_service.get_final_video_path(user.id, project.id, must_exist=False)
+    video_ready = final_path.is_file()
+
+    pages_db = (
+        db.query(PdfPage)
+        .filter(PdfPage.project_id == project.id)
+        .order_by(PdfPage.page_number.asc())
+        .all()
+    )
+    segs_db = (
+        db.query(ScriptSegment)
+        .filter(ScriptSegment.project_id == project.id, ScriptSegment.speaker_label == "narrator")
+        .all()
+    )
+    seg_by_page = {s.page_or_chunk: s for s in segs_db}
+    page_by_num = {p.page_number: p for p in pages_db}
+
+    start_p = int(state.get("start_page", 1))
+    end_p = int(state.get("end_page", page_count))
+    range_nums = sorted(set(list(range(start_p, end_p + 1)) + list(page_by_num.keys())))
+
+    page_items: list[PdfPageStatusOut] = []
+    for num in range_nums:
+        pg = page_by_num.get(num)
+        seg = seg_by_page.get(num)
+        m = _decode_page_meta(seg)
+        script_txt = (pg.narration_script or "") if pg else ""
+        page_items.append(
+            PdfPageStatusOut(
+                page_number=num,
+                status=pg.status if pg else "pending",
+                duration_sec=pg.duration_sec if pg else None,
+                has_audio=bool(pg and pg.audio_url),
+                skipped=m["skipped"] or (pg is not None and pg.status == "skipped"),
+                skip_reason=m["skip_reason"],
+                last_prompt=seg.source_text if seg else None,
+                voice_id=seg.voice_id if seg else None,
+                expressivity=m["expressivity"],
+                speed=m["speed"],
+                model_used=m["model_used"],
+                dg_breaks_applied=m["dg_breaks_applied"],
+                script_chars=len(script_txt) if script_txt else 0,
+            )
+        )
+
+    return PdfJobStatusOut(
+        project_id=project.id,
+        state=state["state"],
+        stage=state["stage"],
+        current_page=state["current_page"],
+        total_pages=state["total_pages"],
+        start_page=start_p,
+        end_page=end_p,
+        percent=state["percent"],
+        model_used=state.get("model_used"),
+        video_ready=video_ready,
+        video_stale=bool(state.get("video_stale", False)),
+        video_duration_sec=state.get("video_duration_sec"),
+        video_updated_at=state.get("video_updated_at"),
+        error=state.get("error"),
+        pages=page_items,
+    )
+
+
+async def _run_generate_video_job(
+    app_overrides: dict[Any, Any],
+    user_id: str,
+    project_id: str,
+    start_page: int,
+    end_page: int,
+    total_pdf_pages: int,
+    doc_title: str,
+    voice_id: str,
+    expressivity: int,
+    speed: float,
+    mode: str,
+    force_regenerate: bool,
+    gemini_key: str,
+    deepgram_key: str,
+) -> None:
+    db, gen = _open_bg_session(app_overrides)
+    state = _PROJECT_JOBS[project_id]
+    try:
+        pdf_path = storage_service.get_pdf_path(user_id, project_id)
+        work_dir = storage_service.get_project_work_dir(user_id, project_id)
+        page_nums = list(range(start_page, end_page + 1))
+        total = max(1, len(page_nums))
+
+        # ── Prepare page metadata & JPEGs ──
+        page_ctx: dict[int, dict[str, Any]] = {}
+        for page_num in page_nums:
+            page, _ = _get_or_extract_page(db, user_id, project_id, page_num, commit=False)
+            meta = _get_page_meta_segment(db, project_id, page_num)
+            m = _decode_page_meta(meta)
+            page_jpeg = pdf_service.render_page_jpeg(pdf_path, page_num, max_long_side=1024, quality=78)
+            page_ctx[page_num] = {
+                "page": page,
+                "raw_text": (page.raw_text or "").strip(),
+                "jpeg": page_jpeg,
+                "script": (page.narration_script or "").strip(),
+                "model_used": m["model_used"],
+                "status": page.status,
+                "skipped": m["skipped"] or page.status == "skipped",
+                "skip_reason": m["skip_reason"],
+                "dg_breaks_applied": m["dg_breaks_applied"],
+                "audio_rebuilt": False,
+            }
+
+        # ── STAGE 1: ALL Scripts Together (Parallel, Semaphore=3) ──
+        stage1_done = 0
+        state["stage"] = f"Stage 1/3 — Generating all scripts (0/{total} done)"
+        state["percent"] = 5
+        sem_stage1 = asyncio.Semaphore(3)
+
+        async def _stage1_one(pno: int) -> None:
+            nonlocal stage1_done
+            ctx = page_ctx[pno]
+            if not force_regenerate and (ctx["script"] or ctx["skipped"]):
+                stage1_done += 1
+                state["current_page"] = pno
+                state["stage"] = f"Stage 1/3 — Generating all scripts ({stage1_done}/{total} done)"
+                state["percent"] = 5 + int((stage1_done / total) * 30)
+                return
+
+            async with sem_stage1:
+                raw_text = ctx["raw_text"]
+                image_based = pdf_service.is_page_image_based(raw_text)
+                try:
+                    script, _, res_status, model_used, _ = await gemini_service.prepare_page_narration(
+                        api_key=gemini_key,
+                        raw_text=raw_text,
+                        mode=mode,  # type: ignore[arg-type]
+                        emotional_cues=False,
+                        page_image_bytes=ctx["jpeg"] if (mode == "manga" or image_based) else None,
+                        page_number=pno,
+                        total_pages=total_pdf_pages,
+                        doc_title=doc_title,
+                        content_type=mode,
+                    )
+                    ctx["script"] = script
+                    ctx["status"] = res_status
+                    ctx["model_used"] = model_used
+                    if res_status == "skipped":
+                        ctx["skipped"] = True
+                        ctx["skip_reason"] = "Copyright / pure-credits page skipped automatically"
+                    else:
+                        ctx["skipped"] = False
+                        ctx["skip_reason"] = None
+                    ctx["usage_ok"] = True
+                except Exception as exc:
+                    err_txt = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc!r}"
+                    print(f"[STAGE1] page={pno} reader failed: {err_txt[:180]}", flush=True)
+                    if len(raw_text) >= 25:
+                        ctx["script"] = raw_text
+                        ctx["status"] = "script_ready"
+                        ctx["model_used"] = "raw_text_fallback"
+                        ctx["skipped"] = False
+                        ctx["skip_reason"] = None
+                    else:
+                        ctx["script"] = ""
+                        ctx["status"] = "skipped_reader_failed"
+                        ctx["model_used"] = None
+                        ctx["reader_error"] = err_txt[:200]
+                    ctx["usage_ok"] = False
+                finally:
+                    stage1_done += 1
+                    state["current_page"] = pno
+                    state["stage"] = f"Stage 1/3 — Generating all scripts ({stage1_done}/{total} done)"
+                    state["percent"] = 5 + int((stage1_done / total) * 30)
+
+        await asyncio.gather(*(_stage1_one(pno) for pno in page_nums))
+
+        for pno in page_nums:
+            ctx = page_ctx[pno]
+            pg: PdfPage = ctx["page"]
+            pg.narration_script = ctx["script"]
+            pg.status = ctx["status"]
+            if ctx.get("model_used"):
+                state["model_used"] = ctx["model_used"]
+            if "usage_ok" in ctx:
+                _add_usage_log(
+                    db,
+                    user_id,
+                    "gemini",
+                    f"pdf_script:{ctx.get('model_used') or 'failed'}",
+                    len(ctx["raw_text"]),
+                    "success" if ctx["usage_ok"] else "failed",
+                )
+            _upsert_page_meta_segment(
+                db,
+                project_id,
+                pno,
+                emotion_style=_encode_page_meta(
+                    ctx.get("model_used"),
+                    expressivity,
+                    speed,
+                    skipped=bool(ctx.get("skipped")),
+                    skip_reason=ctx.get("skip_reason"),
+                    dg_breaks_applied=ctx.get("dg_breaks_applied"),
+                ),
+                voice_id=voice_id,
+                last_prompt=ctx.get("reader_error"),
+            )
+        db.commit()
+
+        # ── STAGE 2: ALL Audio Narrations Together (Parallel, Semaphore=3) ──
+        stage2_done = 0
+        state["stage"] = f"Stage 2/3 — Generating all voices (0/{total} done)"
+        state["percent"] = 38
+        sem_stage2 = asyncio.Semaphore(3)
+
+        async def _stage2_one(pno: int) -> None:
+            nonlocal stage2_done
+            ctx = page_ctx[pno]
+            script = (ctx["script"] or "").strip()
+            if ctx.get("skipped") or not script or ctx["status"] in ("skipped", "no_content", "skipped_reader_failed"):
+                ctx["wav_path"] = None
+                stage2_done += 1
+                state["current_page"] = pno
+                state["stage"] = f"Stage 2/3 — Generating all voices ({stage2_done}/{total} done)"
+                state["percent"] = 38 + int((stage2_done / total) * 32)
+                return
+
+            try:
+                existing_wav: Optional[Path] = storage_service.get_audio_path(user_id, project_id, pno)
+            except HTTPException:
+                existing_wav = None
+
+            if not force_regenerate and existing_wav is not None:
+                ctx["wav_path"] = existing_wav
+                stage2_done += 1
+                state["current_page"] = pno
+                state["stage"] = f"Stage 2/3 — Generating all voices ({stage2_done}/{total} done)"
+                state["percent"] = 38 + int((stage2_done / total) * 32)
+                return
+
+            async with sem_stage2:
+                wav_bytes, dur_sec, dg_meta = await deepgram_service.synthesize_deepgram_flux_detailed(
+                    api_key=deepgram_key,
+                    script=script,
+                    voice_id=voice_id,
+                    speed=speed,
+                    expressivity=expressivity,
+                    page_number=pno,
+                )
+                storage_key = storage_service.save_page_audio(user_id, project_id, pno, wav_bytes)
+                ctx["audio_key"] = storage_key
+                ctx["duration_sec"] = dur_sec
+                ctx["wav_path"] = storage_service.get_audio_path(user_id, project_id, pno)
+                ctx["audio_rebuilt"] = True
+                try:
+                    ctx["dg_breaks_applied"] = int(dg_meta.get("dg-breaks-applied") or 0)
+                except ValueError:
+                    ctx["dg_breaks_applied"] = 0
+                stage2_done += 1
+                state["current_page"] = pno
+                state["stage"] = f"Stage 2/3 — Generating all voices ({stage2_done}/{total} done)"
+                state["percent"] = 38 + int((stage2_done / total) * 32)
+
+        await asyncio.gather(*(_stage2_one(pno) for pno in page_nums))
+
+        for pno in page_nums:
+            ctx = page_ctx[pno]
+            if ctx.get("audio_rebuilt"):
+                pg = ctx["page"]
+                pg.audio_url = ctx["audio_key"]
+                pg.duration_sec = ctx["duration_sec"]
+                pg.status = "audio_ready"
+                _add_usage_log(db, user_id, "deepgram", "pdf_narrate_deepgram_flux", len(ctx["script"]), "success")
+                _upsert_page_meta_segment(
+                    db,
+                    project_id,
+                    pno,
+                    emotion_style=_encode_page_meta(
+                        ctx.get("model_used"),
+                        expressivity,
+                        speed,
+                        skipped=bool(ctx.get("skipped")),
+                        skip_reason=ctx.get("skip_reason"),
+                        dg_breaks_applied=ctx.get("dg_breaks_applied"),
+                    ),
+                    voice_id=voice_id,
+                )
+        db.commit()
+
+        # ── STAGE 3: Build Non-Skipped Clips (Parallel, Semaphore=2) & Combine ──
+        active_pages = [pno for pno in page_nums if not page_ctx[pno].get("skipped")]
+        if not active_pages:
+            raise HTTPException(
+                status_code=400,
+                detail="All pages were skipped. Include at least one page to build the video.",
+            )
+
+        state["stage"] = "Stage 3/3 — Building clips & combining final video"
+        state["percent"] = 72
+        sem_stage3 = asyncio.Semaphore(2)
+        clip_paths_by_page: dict[int, Path] = {}
+
+        async def _stage3_one(pno: int) -> None:
+            ctx = page_ctx[pno]
+            clip_path = storage_service.get_page_clip_path(user_id, project_id, pno, must_exist=False)
+            if force_regenerate or ctx.get("audio_rebuilt") or not clip_path.is_file():
+                async with sem_stage3:
+                    clip_dur = await video_service.build_page_clip(
+                        ctx["jpeg"], ctx.get("wav_path"), clip_path, work_dir
+                    )
+                    if not ctx["page"].duration_sec:
+                        ctx["page"].duration_sec = clip_dur
+            clip_paths_by_page[pno] = clip_path
+
+        await asyncio.gather(*(_stage3_one(pno) for pno in active_pages))
+        db.commit()
+
+        ordered_clips = [clip_paths_by_page[pno] for pno in active_pages]
+        final_path = storage_service.get_final_video_path(user_id, project_id, must_exist=False)
+        total_dur = await video_service.concat_page_clips(ordered_clips, final_path, work_dir)
+
+        state["state"] = "completed"
+        state["stage"] = "Video ready"
+        state["percent"] = 100
+        state["video_stale"] = False
+        state["video_duration_sec"] = total_dur
+        state["video_updated_at"] = datetime.now(timezone.utc)
+        state["error"] = None
+    except Exception as exc:
+        err_msg = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc!r}"
+        print(f"[VIDEO_JOB] project={project_id} failed: {err_msg}", flush=True)
+        state["state"] = "failed"
+        state["stage"] = "Failed"
+        state["error"] = str(err_msg)
+    finally:
+        _close_bg_session(db, gen)
+
+
+async def _run_rebuild_video_job(
+    app_overrides: dict[Any, Any],
+    user_id: str,
+    project_id: str,
+    start_page: int,
+    end_page: int,
+) -> None:
+    db, gen = _open_bg_session(app_overrides)
+    state = _PROJECT_JOBS[project_id]
+    try:
+        state["stage"] = "Stitching updated video clips..."
+        state["percent"] = 60
+        pdf_path = storage_service.get_pdf_path(user_id, project_id)
+        work_dir = storage_service.get_project_work_dir(user_id, project_id)
+
+        segs_db = (
+            db.query(ScriptSegment)
+            .filter(ScriptSegment.project_id == project_id, ScriptSegment.speaker_label == "narrator")
+            .all()
+        )
+        pages_db = db.query(PdfPage).filter(PdfPage.project_id == project_id).all()
+        seg_by_page = {s.page_or_chunk: s for s in segs_db}
+        page_by_num = {p.page_number: p for p in pages_db}
+
+        clip_paths: list[Path] = []
+        for page_num in range(start_page, end_page + 1):
+            m = _decode_page_meta(seg_by_page.get(page_num))
+            pg = page_by_num.get(page_num)
+            if m["skipped"] or (pg is not None and pg.status == "skipped"):
+                continue
+            clip_path = storage_service.get_page_clip_path(user_id, project_id, page_num, must_exist=False)
+            if not clip_path.is_file():
+                page_jpeg = pdf_service.render_page_jpeg(pdf_path, page_num, max_long_side=1024, quality=78)
+                try:
+                    wav_path: Optional[Path] = storage_service.get_audio_path(user_id, project_id, page_num)
+                except HTTPException:
+                    wav_path = None
+                await video_service.build_page_clip(page_jpeg, wav_path, clip_path, work_dir)
+            clip_paths.append(clip_path)
+
+        if not clip_paths:
+            raise HTTPException(
+                status_code=400,
+                detail="All pages are skipped. Include at least one page to rebuild the video.",
+            )
+
+        final_path = storage_service.get_final_video_path(user_id, project_id, must_exist=False)
+        total_dur = await video_service.concat_page_clips(clip_paths, final_path, work_dir)
+        state["state"] = "completed"
+        state["stage"] = "Video ready"
+        state["percent"] = 100
+        state["video_stale"] = False
+        state["video_duration_sec"] = total_dur
+        state["video_updated_at"] = datetime.now(timezone.utc)
+        state["error"] = None
+    except Exception as exc:
+        err_msg = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc}"
+        state["state"] = "failed"
+        state["stage"] = "Rebuild failed"
+        state["error"] = str(err_msg)
+    finally:
+        _close_bg_session(db, gen)
 
 
 @router.get("/voices", response_model=PdfVoicesOut)
@@ -151,10 +676,11 @@ def get_pdf_voices(
     current_user: User = Depends(get_current_user),
 ) -> PdfVoicesOut:
     integ = _get_user_integration(db, current_user)
-    preferred = integ.preferred_tts_provider if integ else "gemini_tts"
+    preferred = integ.preferred_tts_provider if integ else "deepgram_flux"
     return PdfVoicesOut(
         preferred_tts_provider=preferred,
         gemini_models=list(gemini_service.ALLOWED_TTS_MODELS),
+        fallback_text_models=list(gemini_service.FALLBACK_MODEL_NAMES),
         gemini_voices=[VoiceOptionOut(**v) for v in gemini_service.GEMINI_VOICES],
         deepgram_voices=[VoiceOptionOut(**v) for v in deepgram_service.DEEPGRAM_FLUX_VOICES],
     )
@@ -279,10 +805,374 @@ def delete_pdf_project(
     current_user: User = Depends(get_current_user),
 ) -> dict[str, bool]:
     project = _get_user_pdf_project(db, current_user, project_id)
+    _PROJECT_JOBS.pop(project.id, None)
     storage_service.delete_project_files(current_user.id, project.id)
     db.delete(project)
     db.commit()
     return {"deleted": True}
+
+
+@router.post("/projects/{project_id}/generate", response_model=PdfJobStatusOut, status_code=202)
+async def generate_project_video(
+    project_id: str,
+    req: GenerateVideoRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> PdfJobStatusOut:
+    project = _get_user_pdf_project(db, current_user, project_id)
+    pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
+    page_count = pdf_service.get_pdf_page_count(pdf_path)
+
+    state = _get_job_state(project.id, page_count, current_user.id)
+    if state["state"] == "running":
+        raise HTTPException(status_code=409, detail="Video generation is already running for this project.")
+
+    integ = _get_user_integration(db, current_user)
+    if integ is None or not integ.gemini_key_encrypted or not integ.deepgram_key_encrypted:
+        raise HTTPException(status_code=400, detail="Both Gemini and Deepgram API keys are required in Settings.")
+    gemini_key = decrypt_secret(integ.gemini_key_encrypted)
+    deepgram_key = decrypt_secret(integ.deepgram_key_encrypted)
+    if not gemini_key or not deepgram_key:
+        raise HTTPException(status_code=400, detail="API keys could not be decrypted.")
+
+    start_p = req.start_page or 1
+    end_p = min(page_count, req.end_page or page_count)
+    if start_p > end_p or start_p < 1 or end_p > page_count:
+        raise HTTPException(status_code=400, detail=f"Invalid page range ({start_p}..{end_p}) for {page_count}-page PDF.")
+
+    state.update(
+        {
+            "state": "running",
+            "stage": "Starting video pipeline...",
+            "current_page": start_p,
+            "total_pages": end_p - start_p + 1,
+            "start_page": start_p,
+            "end_page": end_p,
+            "percent": 1,
+            "error": None,
+        }
+    )
+
+    effective_expr = (
+        req.expressivity
+        if req.expressivity is not None
+        else (2 if req.mode in ("auto", "manga") else 0)
+    )
+
+    task = asyncio.create_task(
+        _run_generate_video_job(
+            app_overrides=request.app.dependency_overrides,
+            user_id=current_user.id,
+            project_id=project.id,
+            start_page=start_p,
+            end_page=end_p,
+            total_pdf_pages=page_count,
+            doc_title=project.title,
+            voice_id=req.voice_id,
+            expressivity=effective_expr,
+            speed=req.speed,
+            mode=req.mode,
+            force_regenerate=req.force_regenerate,
+            gemini_key=gemini_key,
+            deepgram_key=deepgram_key,
+        )
+    )
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return _build_status_out(db, current_user, project, page_count)
+
+
+@router.get("/projects/{project_id}/status", response_model=PdfJobStatusOut)
+def get_project_status(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> PdfJobStatusOut:
+    project = _get_user_pdf_project(db, current_user, project_id)
+    pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
+    page_count = pdf_service.get_pdf_page_count(pdf_path)
+    return _build_status_out(db, current_user, project, page_count)
+
+
+@router.get("/projects/{project_id}/video", response_model=None)
+def stream_project_video(
+    project_id: str,
+    download: int = Query(default=0),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> FileResponse:
+    project = _get_user_pdf_project(db, current_user, project_id)
+    final_path = storage_service.get_final_video_path(current_user.id, project.id, must_exist=True)
+    safe_name = "".join(c if c.isalnum() or c in ("-", "_") else "_" for c in project.title)[:60] or "narrated_pdf"
+    disposition = f'attachment; filename="{safe_name}.mp4"' if download else f'inline; filename="{safe_name}.mp4"'
+    return FileResponse(
+        path=str(final_path),
+        media_type="video/mp4",
+        headers={"Accept-Ranges": "bytes", "Content-Disposition": disposition, "Cache-Control": "no-store"},
+    )
+
+
+@router.get("/projects/{project_id}/pages/{page_number}/image", response_model=None)
+def get_page_preview_image(
+    project_id: str,
+    page_number: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Response:
+    project = _get_user_pdf_project(db, current_user, project_id)
+    cache_path = storage_service.get_page_preview_image_path(current_user.id, project.id, page_number)
+    if cache_path.is_file():
+        return Response(content=cache_path.read_bytes(), media_type="image/jpeg")
+    pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
+    jpeg = pdf_service.render_page_jpeg(pdf_path, page_number, max_long_side=640, quality=78)
+    cache_path.write_bytes(jpeg)
+    return Response(content=jpeg, media_type="image/jpeg")
+
+
+@router.post("/projects/{project_id}/pages/{page_number}/regenerate", response_model=PdfPageStatusOut)
+async def regenerate_page_from_prompt(
+    project_id: str,
+    page_number: int,
+    req: RegeneratePageRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> PdfPageStatusOut:
+    project = _get_user_pdf_project(db, current_user, project_id)
+    integ = _get_user_integration(db, current_user)
+    if integ is None or not integ.gemini_key_encrypted or not integ.deepgram_key_encrypted:
+        raise HTTPException(status_code=400, detail="Both Gemini and Deepgram API keys are required.")
+    gemini_key = decrypt_secret(integ.gemini_key_encrypted)
+    deepgram_key = decrypt_secret(integ.deepgram_key_encrypted)
+    if not gemini_key or not deepgram_key:
+        raise HTTPException(status_code=400, detail="API keys could not be decrypted.")
+
+    page, page_count = _get_or_extract_page(db, current_user.id, project.id, page_number, commit=False)
+    meta = _get_page_meta_segment(db, project.id, page_number)
+    m = _decode_page_meta(meta)
+    prev_model, prev_expr, prev_speed = m["model_used"], m["expressivity"], m["speed"]
+    prev_duration_sec = page.duration_sec
+
+    voice_id = req.voice_id or (meta.voice_id if meta else None) or "flux-haley-en"
+    expressivity = req.expressivity if req.expressivity is not None else prev_expr
+    speed = req.speed if req.speed is not None else prev_speed
+
+    pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
+    page_jpeg = pdf_service.render_page_jpeg(pdf_path, page_number, max_long_side=1024, quality=78)
+    work_dir = storage_service.get_project_work_dir(current_user.id, project.id)
+
+    script, _, result_status, model_used, _ = await gemini_service.prepare_page_narration(
+        api_key=gemini_key,
+        raw_text=page.raw_text or "",
+        mode="auto",
+        emotional_cues=False,
+        page_image_bytes=page_jpeg,
+        user_instruction=req.instruction,
+        previous_script=page.narration_script,
+        page_number=page_number,
+        total_pages=page_count,
+        doc_title=project.title,
+        content_type="auto",
+    )
+    page.narration_script = script
+    page.status = result_status
+    _add_usage_log(db, current_user.id, "gemini", f"pdf_script:{model_used}", len(req.instruction), "success")
+
+    wav_path: Optional[Path] = None
+    dg_breaks: Optional[int] = None
+    skipped = result_status == "skipped"
+    skip_reason = "Marked skipped by prompt" if skipped else None
+
+    if skipped:
+        page.audio_url = None
+        page.duration_sec = None
+        msg = "Marked skipped — will be omitted on rebuild"
+    elif script:
+        wav_bytes, dur_sec, dg_meta = await deepgram_service.synthesize_deepgram_flux_detailed(
+            api_key=deepgram_key,
+            script=script,
+            voice_id=voice_id,
+            speed=speed,
+            expressivity=expressivity,
+            page_number=page_number,
+        )
+        storage_key = storage_service.save_page_audio(current_user.id, project.id, page_number, wav_bytes)
+        page.audio_url = storage_key
+        page.duration_sec = dur_sec
+        page.status = "audio_ready"
+        try:
+            dg_breaks = int(dg_meta.get("dg-breaks-applied") or 0)
+        except ValueError:
+            dg_breaks = 0
+        _add_usage_log(db, current_user.id, "deepgram", "pdf_narrate_deepgram_flux", len(script), "success")
+        wav_path = storage_service.get_audio_path(current_user.id, project.id, page_number)
+        clip_path = storage_service.get_page_clip_path(current_user.id, project.id, page_number, must_exist=False)
+        await video_service.build_page_clip(page_jpeg, wav_path, clip_path, work_dir)
+        prev_str = f"{prev_duration_sec:.1f}s" if prev_duration_sec else "0.0s"
+        msg = f"Regenerated: {prev_str} → {dur_sec:.1f}s"
+    else:
+        page.audio_url = None
+        clip_path = storage_service.get_page_clip_path(current_user.id, project.id, page_number, must_exist=False)
+        clip_dur = await video_service.build_page_clip(page_jpeg, None, clip_path, work_dir)
+        page.duration_sec = clip_dur
+        msg = "Updated (no spoken content on page)"
+
+    _upsert_page_meta_segment(
+        db,
+        project.id,
+        page_number,
+        emotion_style=_encode_page_meta(
+            model_used or prev_model,
+            expressivity,
+            speed,
+            skipped=skipped,
+            skip_reason=skip_reason,
+            dg_breaks_applied=dg_breaks,
+        ),
+        voice_id=voice_id,
+        last_prompt=req.instruction.strip(),
+    )
+    db.commit()
+
+    state = _get_job_state(project.id, page_count, current_user.id)
+    state["video_stale"] = True
+    now_utc = datetime.now(timezone.utc)
+
+    return PdfPageStatusOut(
+        page_number=page_number,
+        status=page.status,
+        duration_sec=page.duration_sec,
+        prev_duration_sec=prev_duration_sec,
+        has_audio=bool(page.audio_url),
+        skipped=skipped,
+        skip_reason=skip_reason,
+        last_prompt=req.instruction.strip(),
+        voice_id=voice_id,
+        expressivity=expressivity,
+        speed=speed,
+        model_used=model_used or prev_model,
+        dg_breaks_applied=dg_breaks,
+        script_chars=len(script) if script else 0,
+        updated_at=now_utc,
+        message=msg,
+    )
+
+
+@router.post("/projects/{project_id}/pages/{page_number}/skip", response_model=PdfPageStatusOut)
+def toggle_skip_page(
+    project_id: str,
+    page_number: int,
+    req: ToggleSkipPageRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> PdfPageStatusOut:
+    project = _get_user_pdf_project(db, current_user, project_id)
+    page, page_count = _get_or_extract_page(db, current_user.id, project.id, page_number, commit=False)
+    meta = _get_page_meta_segment(db, project.id, page_number)
+    m = _decode_page_meta(meta)
+
+    skip_reason = req.skip_reason or ("Excluded by user" if req.skipped else None)
+    if req.skipped:
+        page.status = "skipped"
+    elif page.audio_url:
+        page.status = "audio_ready"
+    elif page.narration_script:
+        page.status = "script_ready"
+    else:
+        page.status = "extracted"
+
+    _upsert_page_meta_segment(
+        db,
+        project.id,
+        page_number,
+        emotion_style=_encode_page_meta(
+            m["model_used"],
+            m["expressivity"],
+            m["speed"],
+            skipped=req.skipped,
+            skip_reason=skip_reason,
+            dg_breaks_applied=m["dg_breaks_applied"],
+        ),
+        voice_id=meta.voice_id if meta else "flux-haley-en",
+    )
+    db.commit()
+
+    state = _get_job_state(project.id, page_count, current_user.id)
+    state["video_stale"] = True
+    script_txt = page.narration_script or ""
+
+    return PdfPageStatusOut(
+        page_number=page_number,
+        status=page.status,
+        duration_sec=page.duration_sec,
+        has_audio=bool(page.audio_url),
+        skipped=req.skipped,
+        skip_reason=skip_reason,
+        last_prompt=meta.source_text if meta else None,
+        voice_id=(meta.voice_id if meta else None) or "flux-haley-en",
+        expressivity=m["expressivity"],
+        speed=m["speed"],
+        model_used=m["model_used"],
+        dg_breaks_applied=m["dg_breaks_applied"],
+        script_chars=len(script_txt),
+        updated_at=datetime.now(timezone.utc),
+        message="Skipped (excluded from video)" if req.skipped else "Included in video",
+    )
+
+
+@router.post("/projects/{project_id}/video/rebuild", response_model=PdfJobStatusOut, status_code=202)
+async def rebuild_project_video(
+    project_id: str,
+    request: Request,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> PdfJobStatusOut:
+    project = _get_user_pdf_project(db, current_user, project_id)
+    pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
+    page_count = pdf_service.get_pdf_page_count(pdf_path)
+
+    state = _get_job_state(project.id, page_count, current_user.id)
+    if state["state"] == "running":
+        raise HTTPException(status_code=409, detail="A video job is already running for this project.")
+
+    start_p = int(state.get("start_page", 1))
+    end_p = int(state.get("end_page", page_count))
+
+    # Ensure at least 1 non-skipped page remains before queuing rebuild
+    segs_db = (
+        db.query(ScriptSegment)
+        .filter(ScriptSegment.project_id == project.id, ScriptSegment.speaker_label == "narrator")
+        .all()
+    )
+    pages_db = db.query(PdfPage).filter(PdfPage.project_id == project.id).all()
+    seg_by_page = {s.page_or_chunk: s for s in segs_db}
+    page_by_num = {p.page_number: p for p in pages_db}
+    non_skipped = [
+        n
+        for n in range(start_p, end_p + 1)
+        if not (_decode_page_meta(seg_by_page.get(n))["skipped"] or (page_by_num.get(n) and page_by_num[n].status == "skipped"))
+    ]
+    if not non_skipped:
+        raise HTTPException(
+            status_code=400,
+            detail="All pages are skipped. Include at least one page before rebuilding the video.",
+        )
+
+    state.update(
+        {
+            "state": "running",
+            "stage": "Rebuilding final MP4 from clips...",
+            "percent": 25,
+            "error": None,
+        }
+    )
+
+    task = asyncio.create_task(
+        _run_rebuild_video_job(request.app.dependency_overrides, current_user.id, project.id, start_p, end_p)
+    )
+    _BACKGROUND_TASKS.add(task)
+    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    return _build_status_out(db, current_user, project, page_count)
 
 
 @router.get("/projects/{project_id}/file", response_model=None)
@@ -308,13 +1198,13 @@ def get_pdf_page(
     current_user: User = Depends(get_current_user),
 ) -> PdfPageOut:
     project = _get_user_pdf_project(db, current_user, project_id)
-    page, page_count = _get_or_extract_page(db, current_user, project, page_number)
+    page, page_count = _get_or_extract_page(db, current_user.id, project.id, page_number)
     meta = _get_page_meta_segment(db, project.id, page_number)
     return _to_page_out(project.id, page_count, page, meta, cached=bool(page.audio_url))
 
 
 @router.post("/projects/{project_id}/pages/{page_number}/script", response_model=PdfPageOut)
-def prepare_page_script(
+async def prepare_page_script(
     project_id: str,
     page_number: int,
     req: PrepareScriptRequest,
@@ -329,27 +1219,49 @@ def prepare_page_script(
     if not gemini_key:
         raise HTTPException(status_code=400, detail="Gemini API key could not be decrypted.")
 
-    page, page_count = _get_or_extract_page(db, current_user, project, page_number)
+    page, page_count = _get_or_extract_page(db, current_user.id, project.id, page_number, commit=False)
     raw_text = page.raw_text or ""
+    image_based = pdf_service.is_page_image_based(raw_text)
+    page_jpeg: Optional[bytes] = None
+    if req.mode == "manga" or (req.mode in ("auto", "exact", "clean") and image_based):
+        pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
+        page_jpeg = pdf_service.render_page_jpeg(pdf_path, page_number, max_long_side=1280, quality=80)
 
     try:
-        script, emotion_style = gemini_service.clean_page_for_narration(
+        script, _, result_status, model_used, fallback_attempts = await gemini_service.prepare_page_narration(
             api_key=gemini_key,
             raw_text=raw_text,
+            mode=req.mode,
             emotional_cues=req.emotional_cues,
             tone_hint=req.tone_hint,
+            page_image_bytes=page_jpeg,
+            preferred_text_model=req.preferred_text_model,
         )
     except HTTPException:
-        _log_usage(db, current_user.id, "gemini", "pdf_script_clean", len(raw_text), "failed")
+        _add_usage_log(db, current_user.id, "gemini", "pdf_script_clean", len(raw_text), "failed")
+        db.commit()
         raise
 
     page.narration_script = script
-    page.status = "script_ready"
-    meta = _upsert_page_meta_segment(db, project.id, page_number, emotion_style=emotion_style)
+    page.status = result_status
+    meta = _upsert_page_meta_segment(
+        db,
+        project.id,
+        page_number,
+        emotion_style=_encode_page_meta(model_used, 0, 1.0),
+    )
+    _add_usage_log(db, current_user.id, "gemini", f"pdf_script:{model_used}", len(raw_text), "success")
     db.commit()
     db.refresh(page)
-    _log_usage(db, current_user.id, "gemini", "pdf_script_clean", len(raw_text), "success")
-    return _to_page_out(project.id, page_count, page, meta, cached=False)
+    return _to_page_out(
+        project.id,
+        page_count,
+        page,
+        meta,
+        cached=False,
+        model_used=model_used,
+        fallback_attempts=fallback_attempts,
+    )
 
 
 @router.put("/projects/{project_id}/pages/{page_number}/script", response_model=PdfPageOut)
@@ -361,7 +1273,7 @@ def update_page_script(
     current_user: User = Depends(get_current_user),
 ) -> PdfPageOut:
     project = _get_user_pdf_project(db, current_user, project_id)
-    page, page_count = _get_or_extract_page(db, current_user, project, page_number)
+    page, page_count = _get_or_extract_page(db, current_user.id, project.id, page_number, commit=False)
     page.narration_script = req.narration_script.strip()
     page.status = "script_ready"
     if req.invalidate_audio:
@@ -389,10 +1301,9 @@ async def narrate_pdf_page(
     current_user: User = Depends(get_current_user),
 ) -> PdfPageOut:
     project = _get_user_pdf_project(db, current_user, project_id)
-    page, page_count = _get_or_extract_page(db, current_user, project, page_number)
+    page, page_count = _get_or_extract_page(db, current_user.id, project.id, page_number, commit=False)
     meta = _get_page_meta_segment(db, project.id, page_number)
 
-    # Return cached audio immediately if available and regeneration is not requested
     if page.audio_url and not req.force_regenerate:
         try:
             storage_service.get_audio_path(current_user.id, project.id, page_number)
@@ -401,9 +1312,9 @@ async def narrate_pdf_page(
             pass
 
     integ = _get_user_integration(db, current_user)
-    provider = req.provider or (integ.preferred_tts_provider if integ else "gemini_tts")
+    provider = req.provider or (integ.preferred_tts_provider if integ else "deepgram_flux")
     if provider not in ("gemini_tts", "deepgram_flux"):
-        provider = "gemini_tts"
+        provider = "deepgram_flux"
 
     gemini_key = decrypt_secret(integ.gemini_key_encrypted) if integ and integ.gemini_key_encrypted else None
     deepgram_key = decrypt_secret(integ.deepgram_key_encrypted) if integ and integ.deepgram_key_encrypted else None
@@ -413,23 +1324,29 @@ async def narrate_pdf_page(
     if provider == "deepgram_flux" and not deepgram_key:
         raise HTTPException(status_code=400, detail="Deepgram API key is required for Deepgram Flux TTS.")
 
-    # Auto-prepare narration script if empty and Gemini key is present; else use raw text
     script = (page.narration_script or "").strip()
-    emotion_style = req.emotion_style or (meta.emotion_style if meta else None) or "warm, clear, engaging audiobook narrator"
+    emotion_style = req.emotion_style or "warm, clear, engaging audiobook narrator"
     if not script:
         raw_text = (page.raw_text or "").strip()
-        if gemini_key and raw_text:
+        image_based = pdf_service.is_page_image_based(raw_text)
+        if gemini_key:
+            page_jpeg = None
+            if image_based:
+                pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
+                page_jpeg = pdf_service.render_page_jpeg(pdf_path, page_number, max_long_side=1280, quality=80)
             try:
-                script, auto_style = gemini_service.clean_page_for_narration(
+                script, auto_style, _, auto_model, _ = await gemini_service.prepare_page_narration(
                     api_key=gemini_key,
                     raw_text=raw_text,
+                    mode="auto",
                     emotional_cues=req.emotional_cues,
                     tone_hint=req.emotion_style,
+                    page_image_bytes=page_jpeg,
                 )
                 if not req.emotion_style:
                     emotion_style = auto_style
                 page.narration_script = script
-                _log_usage(db, current_user.id, "gemini", "pdf_script_clean", len(raw_text), "success")
+                _add_usage_log(db, current_user.id, "gemini", f"pdf_script:{auto_model}", len(raw_text), "success")
             except HTTPException:
                 script = raw_text
         else:
@@ -441,7 +1358,6 @@ async def narrate_pdf_page(
     voice_id = req.voice_id or (meta.voice_id if meta else None) or (
         "Kore" if provider == "gemini_tts" else "flux-haley-en"
     )
-
     usage_provider = "gemini" if provider == "gemini_tts" else "deepgram"
     usage_op = "pdf_narrate_gemini_tts" if provider == "gemini_tts" else "pdf_narrate_deepgram_flux"
 
@@ -463,7 +1379,8 @@ async def narrate_pdf_page(
                 expressivity=req.expressivity,
             )
     except HTTPException:
-        _log_usage(db, current_user.id, usage_provider, usage_op, len(script), "failed")
+        _add_usage_log(db, current_user.id, usage_provider, usage_op, len(script), "failed")
+        db.commit()
         raise
 
     storage_key = storage_service.save_page_audio(current_user.id, project.id, page_number, wav_bytes)
@@ -477,10 +1394,9 @@ async def narrate_pdf_page(
         emotion_style=emotion_style,
         voice_id=voice_id,
     )
+    _add_usage_log(db, current_user.id, usage_provider, usage_op, len(script), "success")
     db.commit()
     db.refresh(page)
-
-    _log_usage(db, current_user.id, usage_provider, usage_op, len(script), "success")
     return _to_page_out(project.id, page_count, page, meta, cached=False)
 
 
@@ -493,4 +1409,12 @@ def stream_page_audio(
 ) -> FileResponse:
     project = _get_user_pdf_project(db, current_user, project_id)
     audio_path = storage_service.get_audio_path(current_user.id, project.id, page_number)
-    return FileResponse(path=str(audio_path), media_type="audio/wav")
+    raw = audio_path.read_bytes()
+    repaired, _ = gemini_service.ensure_wav_bytes(raw)
+    if repaired != raw:
+        audio_path.write_bytes(repaired)
+    return FileResponse(
+        path=str(audio_path),
+        media_type="audio/wav",
+        headers={"Accept-Ranges": "bytes", "Cache-Control": "no-store"},
+    )

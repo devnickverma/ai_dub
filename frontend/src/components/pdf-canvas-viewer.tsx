@@ -26,12 +26,35 @@ export function PdfCanvasViewer({
 
   const [loadedProjectId, setLoadedProjectId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [zoom, setZoom] = useState<number>(1.0);
-  const [fitWidth, setFitWidth] = useState<boolean>(true);
+  const [fitMode, setFitMode] = useState<"page" | "custom">("page");
+  const [zoomMultiplier, setZoomMultiplier] = useState<number>(1.0);
+  const [containerSize, setContainerSize] = useState<{ width: number; height: number }>({
+    width: 600,
+    height: 700,
+  });
   const [rendering, setRendering] = useState<boolean>(false);
 
   const docReady = loadedProjectId === projectId;
   const loadingDoc = !docReady && !error;
+
+  // Track actual available container width & height with ResizeObserver
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    const updateSize = () => {
+      const w = Math.max(200, el.clientWidth - 28);
+      const h = Math.max(200, el.clientHeight - 28);
+      setContainerSize((prev) =>
+        Math.abs(prev.width - w) > 2 || Math.abs(prev.height - h) > 2 ? { width: w, height: h } : prev
+      );
+    };
+
+    updateSize();
+    const observer = new ResizeObserver(updateSize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, []);
 
   // Load PDF document once per projectId
   useEffect(() => {
@@ -89,7 +112,7 @@ export function PdfCanvasViewer({
     };
   }, [projectId]);
 
-  // Render active page onto HiDPI canvas
+  // Render active page onto HiDPI canvas fitted to available width & height
   useEffect(() => {
     if (!docReady || !pdfDocRef.current || !canvasRef.current) return;
 
@@ -111,22 +134,25 @@ export function PdfCanvasViewer({
         const page = await doc.getPage(clampedPage);
         if (cancelled) return;
 
-        const baseViewport = page.getViewport({ scale: 1 });
-        let effectiveScale = zoom;
-        if (fitWidth && containerRef.current) {
-          const availWidth = Math.max(280, containerRef.current.clientWidth - 32);
-          effectiveScale = availWidth / baseViewport.width;
-        }
+        const unscaled = page.getViewport({ scale: 1 });
+        const fitScale = Math.min(
+          containerSize.width / unscaled.width,
+          containerSize.height / unscaled.height
+        );
+        const effectiveScale =
+          fitMode === "page" ? Math.max(0.1, fitScale) : Math.max(0.1, fitScale * zoomMultiplier);
 
         const viewport = page.getViewport({ scale: effectiveScale });
         const canvas = canvasRef.current;
         if (!canvas || cancelled) return;
 
+        const cssW = Math.floor(viewport.width);
+        const cssH = Math.floor(viewport.height);
         const dpr = Math.min(window.devicePixelRatio || 1, 2);
-        canvas.width = Math.floor(viewport.width * dpr);
-        canvas.height = Math.floor(viewport.height * dpr);
-        canvas.style.width = `${Math.floor(viewport.width)}px`;
-        canvas.style.height = `${Math.floor(viewport.height)}px`;
+        canvas.width = Math.floor(cssW * dpr);
+        canvas.height = Math.floor(cssH * dpr);
+        canvas.style.width = `${cssW}px`;
+        canvas.style.height = `${cssH}px`;
 
         const ctx = canvas.getContext("2d");
         if (!ctx) return;
@@ -156,7 +182,7 @@ export function PdfCanvasViewer({
         }
       }
     };
-  }, [docReady, pageNumber, zoom, fitWidth]);
+  }, [docReady, pageNumber, fitMode, zoomMultiplier, containerSize]);
 
   function handleJumpSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -168,24 +194,26 @@ export function PdfCanvasViewer({
     }
   }
 
+  const isZoomedIn = fitMode === "custom" && zoomMultiplier > 1.01;
+
   return (
-    <div className="flex flex-col h-full border border-slate-800 bg-[#111827] rounded-xl overflow-hidden">
+    <div className="flex flex-col h-full min-w-0 min-h-0 border border-slate-800 bg-[#111827] rounded-xl overflow-hidden">
       {/* Toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 bg-[#0d1320]">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2 border-b border-slate-800 bg-[#0d1320]">
         <div className="flex items-center gap-1.5">
           <button
             type="button"
             disabled={pageNumber <= 1}
             onClick={() => onPageChange(Math.max(1, pageNumber - 1))}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-xs text-slate-200 transition"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-600 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs text-slate-100 transition"
             title="Previous page"
           >
             <ChevronLeft className="w-3.5 h-3.5" />
             Prev
           </button>
 
-          <form onSubmit={handleJumpSubmit} className="inline-flex items-center gap-1.5 text-xs text-slate-400">
-            <span>Page</span>
+          <form onSubmit={handleJumpSubmit} className="inline-flex items-center gap-1.5 text-xs text-slate-200">
+            <span className="font-medium text-slate-300">Page</span>
             <input
               key={pageNumber}
               ref={jumpInputRef}
@@ -193,16 +221,16 @@ export function PdfCanvasViewer({
               inputMode="numeric"
               defaultValue={String(pageNumber)}
               onBlur={handleJumpSubmit}
-              className="w-11 px-1.5 py-0.5 text-center font-mono text-xs bg-[#0b0f17] border border-slate-700 rounded text-slate-100 focus:outline-none focus:border-emerald-500"
+              className="w-14 px-2 py-1 text-center font-mono text-xs font-semibold bg-[#0b0f17] border border-slate-600 rounded text-white focus:outline-none focus:border-emerald-400"
             />
-            <span className="font-mono">/ {pageCount}</span>
+            <span className="font-mono text-slate-200 font-semibold">/ {pageCount}</span>
           </form>
 
           <button
             type="button"
             disabled={pageNumber >= pageCount}
             onClick={() => onPageChange(Math.min(pageCount, pageNumber + 1))}
-            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-xs text-slate-200 transition"
+            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-600 bg-slate-800 hover:bg-slate-700 disabled:opacity-40 text-xs text-slate-100 transition"
             title="Next page"
           >
             Next
@@ -210,14 +238,14 @@ export function PdfCanvasViewer({
           </button>
         </div>
 
-        <div className="flex items-center gap-1">
+        <div className="flex items-center gap-1.5">
           <button
             type="button"
             onClick={() => {
-              setFitWidth(false);
-              setZoom((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))));
+              setFitMode("custom");
+              setZoomMultiplier((z) => Math.max(0.5, Number((z - 0.15).toFixed(2))));
             }}
-            className="p-1.5 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-300 transition"
+            className="p-1.5 rounded border border-slate-600 bg-slate-800 hover:bg-slate-700 text-slate-100 transition"
             title="Zoom out"
           >
             <ZoomOut className="w-3.5 h-3.5" />
@@ -225,37 +253,40 @@ export function PdfCanvasViewer({
           <button
             type="button"
             onClick={() => {
-              setFitWidth(false);
-              setZoom(1.0);
+              setFitMode("custom");
+              setZoomMultiplier(1.0);
             }}
-            className={`px-2 py-1 rounded border text-[11px] font-mono transition ${
-              !fitWidth && Math.abs(zoom - 1.0) < 0.01
-                ? "border-emerald-600 bg-emerald-950/50 text-emerald-300"
-                : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+            className={`px-2.5 py-1 rounded border text-[11px] font-mono font-semibold transition ${
+              fitMode === "custom" && Math.abs(zoomMultiplier - 1.0) < 0.01
+                ? "border-emerald-500 bg-emerald-600 text-white"
+                : "border-slate-600 bg-slate-800 text-slate-100 hover:bg-slate-700"
             }`}
           >
-            100%
+            {Math.round(zoomMultiplier * 100)}%
           </button>
           <button
             type="button"
             onClick={() => {
-              setFitWidth(false);
-              setZoom((z) => Math.min(2.5, Number((z + 0.15).toFixed(2))));
+              setFitMode("custom");
+              setZoomMultiplier((z) => Math.min(2.5, Number((z + 0.15).toFixed(2))));
             }}
-            className="p-1.5 rounded border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-300 transition"
+            className="p-1.5 rounded border border-slate-600 bg-slate-800 hover:bg-slate-700 text-slate-100 transition"
             title="Zoom in"
           >
             <ZoomIn className="w-3.5 h-3.5" />
           </button>
           <button
             type="button"
-            onClick={() => setFitWidth(true)}
-            className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[11px] font-mono transition ${
-              fitWidth
-                ? "border-emerald-600 bg-emerald-950/50 text-emerald-300"
-                : "border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800"
+            onClick={() => {
+              setFitMode("page");
+              setZoomMultiplier(1.0);
+            }}
+            className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-mono font-semibold transition ${
+              fitMode === "page"
+                ? "border-emerald-500 bg-emerald-600 text-white"
+                : "border-slate-600 bg-slate-800 text-slate-100 hover:bg-slate-700"
             }`}
-            title="Fit width"
+            title="Fit entire page"
           >
             <Maximize2 className="w-3 h-3" />
             Fit
@@ -266,7 +297,9 @@ export function PdfCanvasViewer({
       {/* Canvas Viewport */}
       <div
         ref={containerRef}
-        className="flex-1 overflow-auto bg-[#0b0f17] p-4 flex items-start justify-center min-h-[420px] max-h-[75vh]"
+        className={`flex-1 min-h-0 min-w-0 bg-[#0b0f17] p-3 flex ${
+          isZoomedIn ? "overflow-auto items-start justify-center" : "overflow-hidden items-center justify-center"
+        }`}
       >
         {loadingDoc ? (
           <div className="flex flex-col items-center justify-center py-24 text-xs text-slate-400 gap-2">
@@ -276,12 +309,12 @@ export function PdfCanvasViewer({
         ) : error ? (
           <div className="py-16 text-center text-xs text-red-400">{error}</div>
         ) : (
-          <div className="relative shadow-2xl border border-slate-800 bg-white">
+          <div className="relative shadow-2xl border border-slate-700/80 bg-white rounded-sm shrink-0">
             <canvas ref={canvasRef} className="block" />
             {rendering && (
-              <div className="absolute top-2 right-2 px-2 py-1 rounded bg-slate-900/80 text-[10px] font-mono text-emerald-300 flex items-center gap-1">
+              <div className="absolute top-2 right-2 px-2 py-1 rounded bg-slate-900/85 text-[10px] font-mono text-emerald-300 flex items-center gap-1">
                 <Loader2 className="w-3 h-3 animate-spin" />
-                Rendering
+                Fitting
               </div>
             )}
           </div>

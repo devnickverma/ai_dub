@@ -2,48 +2,45 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import {
   ArrowLeft,
   ArrowRight,
   BookOpen,
-  CheckCircle2,
-  ChevronDown,
-  ChevronUp,
+  Download,
   FileText,
+  Film,
   Loader2,
   Lock,
-  Pause,
-  Play,
+  Pencil,
   RefreshCw,
-  Save,
-  Sparkles,
   Trash2,
   UploadCloud,
-  Volume2,
+  Wand2,
 } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { useAuth } from "@/components/auth-provider";
-import { PdfCanvasViewer } from "@/components/pdf-canvas-viewer";
 import {
   api,
   ApiError,
-  PdfPageOut,
+  PdfJobStatusOut,
   PdfProjectDetailOut,
   PdfProjectSummaryOut,
   PdfVoicesOut,
 } from "@/lib/api";
 
-type EngineMode = "gemini_flash" | "gemini_lite" | "deepgram_flux";
+type NarrationMode = "auto" | "exact" | "clean" | "manga";
 
-const STYLE_PRESETS = [
-  "warm, clear, engaging audiobook narrator",
-  "calm, scholarly documentary voice",
-  "dramatic, expressive storytelling tone",
-  "upbeat, conversational podcast host",
+const EXPRESSIVITY_TICKS: { value: number; label: string }[] = [
+  { value: -2, label: "-2 Calm" },
+  { value: -1, label: "-1 Soft" },
+  { value: 0, label: "0 Natural" },
+  { value: 1, label: "+1 Lively" },
+  { value: 2, label: "+2 Animated" },
 ];
 
-function formatTime(sec: number): string {
-  if (!Number.isFinite(sec) || sec < 0) return "0:00";
+function formatDuration(sec: number | null | undefined): string {
+  if (!sec || !Number.isFinite(sec)) return "0:00";
   const m = Math.floor(sec / 60);
   const s = Math.floor(sec % 60);
   return `${m}:${s.toString().padStart(2, "0")}`;
@@ -51,6 +48,7 @@ function formatTime(sec: number): string {
 
 export default function PdfStudioPage() {
   const { cloudAiReady } = useAuth();
+  const router = useRouter();
 
   // Library & upload state
   const [projects, setProjects] = useState<PdfProjectSummaryOut[]>([]);
@@ -59,41 +57,90 @@ export default function PdfStudioPage() {
   const [dragOver, setDragOver] = useState(false);
   const [uploadTitle, setUploadTitle] = useState("");
   const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const [bannerError, setBannerError] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
-  // Active reader state
+  // Active project & video job state
   const [activeProject, setActiveProject] = useState<PdfProjectDetailOut | null>(null);
-  const [pageNumber, setPageNumber] = useState(1);
-  const [pageData, setPageData] = useState<PdfPageOut | null>(null);
-  const [loadingPage, setLoadingPage] = useState(false);
-
-  // Voice & narration controls
+  const [jobStatus, setJobStatus] = useState<PdfJobStatusOut | null>(null);
   const [voices, setVoices] = useState<PdfVoicesOut | null>(null);
-  const [engineMode, setEngineMode] = useState<EngineMode>("gemini_flash");
-  const [voiceId, setVoiceId] = useState<string>("Kore");
-  const [emotionStyle, setEmotionStyle] = useState<string>(STYLE_PRESETS[0]);
-  const [emotionalCues, setEmotionalCues] = useState<boolean>(true);
-  const [expressivity, setExpressivity] = useState<number>(0);
 
-  // Script & raw text
-  const [scriptDraft, setScriptDraft] = useState<string>("");
-  const [scriptDirty, setScriptDirty] = useState<boolean>(false);
-  const [showRawText, setShowRawText] = useState<boolean>(false);
-  const [preparingScript, setPreparingScript] = useState<boolean>(false);
-  const [savingScript, setSavingScript] = useState<boolean>(false);
-  const [generatingAudio, setGeneratingAudio] = useState<boolean>(false);
+  // Setup controls
+  const [startPage, setStartPage] = useState<number>(1);
+  const [endPage, setEndPage] = useState<number>(1);
+  const [mode, setMode] = useState<NarrationMode>("auto");
+  const [voiceId, setVoiceId] = useState<string>("flux-haley-en");
+  const [expressivity, setExpressivity] = useState<number>(2);
+  const [videoVersion, setVideoVersion] = useState<number>(() => Date.now());
+  const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const generatingLockRef = useRef<boolean>(false);
 
-  // Audio playback & prefetch
-  const audioRef = useRef<HTMLAudioElement | null>(null);
-  const [audioSrc, setAudioSrc] = useState<string | null>(null);
-  const [isPlaying, setIsPlaying] = useState<boolean>(false);
-  const [currentTime, setCurrentTime] = useState<number>(0);
-  const [duration, setDuration] = useState<number>(0);
-  const [playbackRate, setPlaybackRate] = useState<number>(1.0);
-  const [autoAdvance, setAutoAdvance] = useState<boolean>(true);
-  const [prefetchEnabled, setPrefetchEnabled] = useState<boolean>(true);
-  const [prefetchingPage, setPrefetchingPage] = useState<number | null>(null);
-  const prefetchedPagesRef = useRef<Set<string>>(new Set());
+  const deepgramVoices = useMemo(() => voices?.deepgram_voices || [], [voices]);
+
+  const stopPolling = useCallback(() => {
+    if (pollRef.current) {
+      clearInterval(pollRef.current);
+      pollRef.current = null;
+    }
+  }, []);
+
+  const refreshStatus = useCallback(
+    async (projectId: string) => {
+      try {
+        const st = await api.getPdfProjectStatus(projectId);
+        setJobStatus(st);
+        if (st.state !== "running") {
+          stopPolling();
+          if (st.state === "completed") {
+            setVideoVersion(Date.now());
+          }
+          if (st.state === "failed" && st.error) {
+            setErrorMsg(st.error);
+          }
+        }
+      } catch (err) {
+        stopPolling();
+        setErrorMsg(err instanceof ApiError ? err.message : "Failed to fetch job status.");
+      }
+    },
+    [stopPolling]
+  );
+
+  const startPolling = useCallback(
+    (projectId: string) => {
+      stopPolling();
+      pollRef.current = setInterval(() => {
+        refreshStatus(projectId);
+      }, 1500);
+    },
+    [stopPolling, refreshStatus]
+  );
+
+  useEffect(() => {
+    return () => stopPolling();
+  }, [stopPolling]);
+
+  const openProject = useCallback(
+    async (projectId: string) => {
+      setErrorMsg(null);
+      try {
+        const [detail, st] = await Promise.all([
+          api.getPdfProject(projectId),
+          api.getPdfProjectStatus(projectId),
+        ]);
+        setActiveProject(detail);
+        setJobStatus(st);
+        setStartPage(st.start_page || 1);
+        setEndPage(st.end_page || detail.page_count);
+        setVideoVersion(Date.now());
+        if (st.state === "running") {
+          startPolling(projectId);
+        }
+      } catch (err) {
+        setErrorMsg(err instanceof ApiError ? err.message : "Failed to open project.");
+      }
+    },
+    [startPolling]
+  );
 
   const loadLibrary = useCallback(async () => {
     try {
@@ -103,15 +150,13 @@ export default function PdfStudioPage() {
       ]);
       setProjects(projList);
       setVoices(voiceList);
-      if (voiceList.preferred_tts_provider === "deepgram_flux") {
-        setEngineMode("deepgram_flux");
-        setVoiceId(voiceList.deepgram_voices[0]?.id || "flux-haley-en");
-      } else {
-        setEngineMode("gemini_flash");
-        setVoiceId(voiceList.gemini_voices[0]?.id || "Kore");
+      if (voiceList.deepgram_voices.length > 0) {
+        setVoiceId((prev) =>
+          voiceList.deepgram_voices.some((v) => v.id === prev) ? prev : voiceList.deepgram_voices[0].id
+        );
       }
     } catch (err) {
-      setBannerError(err instanceof ApiError ? err.message : "Failed to load PDF library.");
+      setErrorMsg(err instanceof ApiError ? err.message : "Failed to load PDF library.");
     } finally {
       setLoadingLibrary(false);
     }
@@ -121,90 +166,33 @@ export default function PdfStudioPage() {
     if (!cloudAiReady) return;
     let cancelled = false;
     async function init() {
-      if (!cancelled) {
-        await loadLibrary();
+      if (cancelled) return;
+      await loadLibrary();
+      const params = new URLSearchParams(window.location.search);
+      const pid = params.get("project");
+      if (pid && !cancelled) {
+        await openProject(pid);
       }
     }
     init();
     return () => {
       cancelled = true;
     };
-  }, [cloudAiReady, loadLibrary]);
-
-  const activeVoiceOptions = useMemo(() => {
-    if (!voices) return [];
-    return engineMode === "deepgram_flux" ? voices.deepgram_voices : voices.gemini_voices;
-  }, [voices, engineMode]);
-
-  const effectiveVoiceId = useMemo(() => {
-    if (activeVoiceOptions.length === 0) return voiceId;
-    return activeVoiceOptions.some((v) => v.id === voiceId) ? voiceId : activeVoiceOptions[0].id;
-  }, [activeVoiceOptions, voiceId]);
-
-  function handleEngineChange(nextMode: EngineMode) {
-    setEngineMode(nextMode);
-    if (voices) {
-      const pool = nextMode === "deepgram_flux" ? voices.deepgram_voices : voices.gemini_voices;
-      if (pool.length > 0 && !pool.some((v) => v.id === voiceId)) {
-        setVoiceId(pool[0].id);
-      }
-    }
-  }
-
-  const loadPage = useCallback(async (projectId: string, targetPage: number) => {
-    setLoadingPage(true);
-    setBannerError(null);
-    setIsPlaying(false);
-    setCurrentTime(0);
-    try {
-      const pg = await api.getPdfPage(projectId, targetPage);
-      setPageData(pg);
-      setScriptDraft(pg.narration_script || pg.raw_text || "");
-      setScriptDirty(false);
-      if (pg.emotion_style) setEmotionStyle(pg.emotion_style);
-      if (pg.voice_id) setVoiceId(pg.voice_id);
-      setAudioSrc(pg.audio_url ? `${pg.audio_url}?t=${Date.now()}` : null);
-      setDuration(pg.duration_sec || 0);
-    } catch (err) {
-      setBannerError(err instanceof ApiError ? err.message : "Failed to load page.");
-    } finally {
-      setLoadingPage(false);
-    }
-  }, []);
-
-  async function openProject(projectId: string) {
-    setBannerError(null);
-    try {
-      const detail = await api.getPdfProject(projectId);
-      setActiveProject(detail);
-      setPageNumber(1);
-      prefetchedPagesRef.current.clear();
-      await loadPage(projectId, 1);
-    } catch (err) {
-      setBannerError(err instanceof ApiError ? err.message : "Failed to open project.");
-    }
-  }
-
-  async function handlePageChange(nextPage: number) {
-    if (!activeProject) return;
-    const clamped = Math.max(1, Math.min(activeProject.page_count, nextPage));
-    setPageNumber(clamped);
-    await loadPage(activeProject.id, clamped);
-  }
+  }, [cloudAiReady, loadLibrary, openProject]);
 
   async function handleUpload(e: React.FormEvent) {
     e.preventDefault();
     if (!selectedFile) return;
     if (!selectedFile.name.toLowerCase().endsWith(".pdf")) {
-      setBannerError("Please choose a valid .pdf file.");
+      setErrorMsg("Please choose a valid .pdf file.");
       return;
     }
-    if (selectedFile.size > 25 * 1024 * 1024) {
-      setBannerError("PDF exceeds the 25 MB limit.");
+    if (selectedFile.size > 50 * 1024 * 1024) {
+      setErrorMsg("PDF exceeds the 50 MB limit.");
       return;
     }
     setUploading(true);
-    setBannerError(null);
+    setErrorMsg(null);
     try {
       const created = await api.uploadPdfProject(selectedFile, uploadTitle);
       setSelectedFile(null);
@@ -212,281 +200,131 @@ export default function PdfStudioPage() {
       await loadLibrary();
       await openProject(created.id);
     } catch (err) {
-      setBannerError(err instanceof ApiError ? err.message : "PDF upload failed.");
+      setErrorMsg(err instanceof ApiError ? err.message : "PDF upload failed.");
     } finally {
       setUploading(false);
     }
   }
 
   async function handleDeleteProject(projectId: string) {
-    setBannerError(null);
+    setErrorMsg(null);
     try {
       await api.deletePdfProject(projectId);
       if (activeProject?.id === projectId) {
+        stopPolling();
         setActiveProject(null);
-        setPageData(null);
+        setJobStatus(null);
       }
       await loadLibrary();
     } catch (err) {
-      setBannerError(err instanceof ApiError ? err.message : "Delete failed.");
+      setErrorMsg(err instanceof ApiError ? err.message : "Delete failed.");
     }
   }
 
-  async function handlePrepareScript() {
-    if (!activeProject) return;
-    setPreparingScript(true);
-    setBannerError(null);
+  async function handleGenerateVideo(forceRegenerate = false) {
+    if (!activeProject || generatingLockRef.current || isRunning) return;
+    generatingLockRef.current = true;
+    setErrorMsg(null);
+    const s = Math.max(1, Math.min(activeProject.page_count, startPage));
+    const e = Math.max(s, Math.min(activeProject.page_count, endPage));
     try {
-      const updated = await api.preparePdfPageScript(activeProject.id, pageNumber, {
-        emotional_cues: engineMode !== "deepgram_flux" && emotionalCues,
-        tone_hint: emotionStyle,
-      });
-      setPageData(updated);
-      setScriptDraft(updated.narration_script || "");
-      setScriptDirty(false);
-      if (updated.emotion_style) setEmotionStyle(updated.emotion_style);
-    } catch (err) {
-      setBannerError(err instanceof ApiError ? err.message : "Script preparation failed.");
-    } finally {
-      setPreparingScript(false);
-    }
-  }
-
-  async function handleSaveScript(invalidateAudio = false) {
-    if (!activeProject || !scriptDraft.trim()) return;
-    setSavingScript(true);
-    setBannerError(null);
-    try {
-      const updated = await api.updatePdfPageScript(activeProject.id, pageNumber, {
-        narration_script: scriptDraft.trim(),
-        emotion_style: emotionStyle,
+      const st = await api.generatePdfVideo(activeProject.id, {
+        start_page: s,
+        end_page: e,
         voice_id: voiceId,
-        invalidate_audio: invalidateAudio,
-      });
-      setPageData(updated);
-      setScriptDirty(false);
-      if (invalidateAudio) setAudioSrc(null);
-    } catch (err) {
-      setBannerError(err instanceof ApiError ? err.message : "Failed to save script.");
-    } finally {
-      setSavingScript(false);
-    }
-  }
-
-  const triggerPrefetchNextPage = useCallback(
-    async (project: PdfProjectDetailOut, currentPg: number) => {
-      if (!prefetchEnabled) return;
-      const nextPg = currentPg + 1;
-      if (nextPg > project.page_count) return;
-      const cacheKey = `${project.id}:${nextPg}`;
-      if (prefetchedPagesRef.current.has(cacheKey)) return;
-      const alreadyCached = project.pages.some((p) => p.page_number === nextPg && p.has_audio);
-      if (alreadyCached) {
-        prefetchedPagesRef.current.add(cacheKey);
-        return;
-      }
-
-      prefetchedPagesRef.current.add(cacheKey);
-      setPrefetchingPage(nextPg);
-      try {
-        await api.narratePdfPage(project.id, nextPg, {
-          provider: engineMode === "deepgram_flux" ? "deepgram_flux" : "gemini_tts",
-          model: engineMode === "gemini_lite" ? "gemini-3.8-flash-lite-tts" : "gemini-3.8-flash-tts",
-          voice_id: voiceId,
-          emotion_style: emotionStyle,
-          expressivity: engineMode === "deepgram_flux" ? expressivity : undefined,
-          emotional_cues: engineMode !== "deepgram_flux" && emotionalCues,
-        });
-        const refreshed = await api.getPdfProject(project.id);
-        setActiveProject(refreshed);
-      } catch {
-        // Prefetch failures must never interrupt active playback
-      } finally {
-        setPrefetchingPage((prev) => (prev === nextPg ? null : prev));
-      }
-    },
-    [prefetchEnabled, engineMode, voiceId, emotionStyle, expressivity, emotionalCues]
-  );
-
-  async function handleGenerateAndPlay(forceRegenerate = false) {
-    if (!activeProject) return;
-    setGeneratingAudio(true);
-    setBannerError(null);
-    try {
-      if (scriptDirty && scriptDraft.trim()) {
-        await api.updatePdfPageScript(activeProject.id, pageNumber, {
-          narration_script: scriptDraft.trim(),
-          emotion_style: emotionStyle,
-          voice_id: voiceId,
-          invalidate_audio: forceRegenerate,
-        });
-        setScriptDirty(false);
-      }
-
-      const updated = await api.narratePdfPage(activeProject.id, pageNumber, {
-        provider: engineMode === "deepgram_flux" ? "deepgram_flux" : "gemini_tts",
-        model: engineMode === "gemini_lite" ? "gemini-3.8-flash-lite-tts" : "gemini-3.8-flash-tts",
-        voice_id: voiceId,
-        emotion_style: emotionStyle,
-        expressivity: engineMode === "deepgram_flux" ? expressivity : undefined,
-        emotional_cues: engineMode !== "deepgram_flux" && emotionalCues,
+        expressivity,
+        speed: 1.0,
+        mode,
         force_regenerate: forceRegenerate,
       });
-
-      setPageData(updated);
-      if (updated.narration_script) setScriptDraft(updated.narration_script);
-      setDuration(updated.duration_sec || 0);
-
-      const url = updated.audio_url ? `${updated.audio_url}?t=${Date.now()}` : null;
-      setAudioSrc(url);
-
-      // Refresh project cache summary
-      api.getPdfProject(activeProject.id).then(setActiveProject).catch(() => {});
-
-      if (url && audioRef.current) {
-        audioRef.current.src = url;
-        audioRef.current.playbackRate = playbackRate;
-        await audioRef.current.play();
-        setIsPlaying(true);
-      }
-
-      // Kick off silent next-page prefetch
-      triggerPrefetchNextPage(activeProject, pageNumber);
+      setJobStatus(st);
+      startPolling(activeProject.id);
     } catch (err) {
-      setBannerError(err instanceof ApiError ? err.message : "Audio synthesis failed.");
+      setErrorMsg(err instanceof ApiError ? err.message : "Could not start video generation.");
     } finally {
-      setGeneratingAudio(false);
+      generatingLockRef.current = false;
     }
   }
 
-  function togglePlayPause() {
-    const audio = audioRef.current;
-    if (!audio || !audioSrc) {
-      handleGenerateAndPlay(false);
-      return;
-    }
-    if (audio.paused) {
-      audio.playbackRate = playbackRate;
-      audio.play().then(() => setIsPlaying(true)).catch(() => {});
-      if (activeProject) triggerPrefetchNextPage(activeProject, pageNumber);
-    } else {
-      audio.pause();
-      setIsPlaying(false);
+  async function handleRebuildVideo() {
+    if (!activeProject) return;
+    setErrorMsg(null);
+    try {
+      const st = await api.rebuildPdfVideo(activeProject.id);
+      setJobStatus(st);
+      startPolling(activeProject.id);
+    } catch (err) {
+      setErrorMsg(err instanceof ApiError ? err.message : "Could not rebuild video.");
     }
   }
 
-  useEffect(() => {
-    if (audioRef.current) {
-      audioRef.current.playbackRate = playbackRate;
-    }
-  }, [playbackRate]);
-
-  async function handleAudioEnded() {
-    setIsPlaying(false);
-    if (!autoAdvance || !activeProject) return;
-    if (pageNumber < activeProject.page_count) {
-      const nextPg = pageNumber + 1;
-      setPageNumber(nextPg);
-      setLoadingPage(true);
-      try {
-        const pg = await api.getPdfPage(activeProject.id, nextPg);
-        setPageData(pg);
-        setScriptDraft(pg.narration_script || pg.raw_text || "");
-        setScriptDirty(false);
-        setDuration(pg.duration_sec || 0);
-        if (pg.audio_url && audioRef.current) {
-          const url = `${pg.audio_url}?t=${Date.now()}`;
-          setAudioSrc(url);
-          audioRef.current.src = url;
-          audioRef.current.playbackRate = playbackRate;
-          await audioRef.current.play();
-          setIsPlaying(true);
-          triggerPrefetchNextPage(activeProject, nextPg);
-        } else {
-          setAudioSrc(null);
-        }
-      } finally {
-        setLoadingPage(false);
-      }
-    }
-  }
+  const isRunning = jobStatus?.state === "running";
+  const videoReady = Boolean(jobStatus?.video_ready);
 
   return (
     <AppShell>
-      <div className="max-w-7xl mx-auto space-y-5">
-        {/* Header */}
+      <div className="max-w-6xl mx-auto space-y-5">
+        {/* Compact Header */}
         <div className="flex items-center justify-between flex-wrap gap-3">
-          <div className="flex items-center gap-3">
+          <div className="flex items-center gap-3 min-w-0">
             {activeProject && (
               <button
                 type="button"
                 onClick={() => {
+                  stopPolling();
                   setActiveProject(null);
-                  setPageData(null);
-                  setAudioSrc(null);
-                  setIsPlaying(false);
+                  setJobStatus(null);
+                  setErrorMsg(null);
+                  router.replace("/studio/pdf");
                   loadLibrary();
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-xs text-slate-200 transition"
+                className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-xs text-slate-200 transition shrink-0"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
                 Library
               </button>
             )}
-            <div>
-              <h1 className="text-xl font-bold text-slate-100">
-                {activeProject ? activeProject.title : "Split-Screen PDF Narration Reader"}
+            <div className="min-w-0">
+              <h1 className="text-xl font-bold text-slate-100 truncate">
+                {activeProject ? activeProject.title : "PDF Video Narration Studio"}
               </h1>
               <p className="text-xs text-slate-400 mt-0.5">
                 {activeProject
-                  ? `Page ${pageNumber} of ${activeProject.page_count} • ${activeProject.generated_pages_count} / ${activeProject.page_count} pages cached`
-                  : "PDF.js client-side canvas + lazy PyMuPDF extraction + Gemini 3.5 script prep + Gemini 3.8 / Deepgram Flux TTS"}
+                  ? `${activeProject.page_count} pages`
+                  : "Upload any PDF (books, reports, manga, scans) and generate a narrated MP4 video"}
               </p>
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
-            {prefetchingPage !== null && (
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded text-[11px] font-mono bg-sky-950/60 text-sky-300 border border-sky-800/70">
-                <Loader2 className="w-3 h-3 animate-spin" />
-                Prefetching Page {prefetchingPage}...
-              </span>
-            )}
-            {activeProject && pageData && (
-              <span
-                className={`px-2.5 py-1 rounded text-[11px] font-mono border ${
-                  pageData.audio_url
-                    ? "bg-emerald-950/50 text-emerald-300 border-emerald-700/60"
-                    : pageData.status === "script_ready"
-                    ? "bg-amber-950/50 text-amber-300 border-amber-700/60"
-                    : "bg-slate-800 text-slate-300 border-slate-700"
-                }`}
-              >
-                {pageData.audio_url
-                  ? "AUDIO CACHED"
-                  : pageData.status === "script_ready"
-                  ? "SCRIPT READY"
-                  : "EXTRACTED"}
-              </span>
-            )}
-          </div>
+          {activeProject && jobStatus && (
+            <span
+              className={`px-2.5 py-1 rounded text-[11px] font-mono border ${
+                jobStatus.state === "running"
+                  ? "bg-sky-950/60 text-sky-300 border-sky-700/70"
+                  : jobStatus.video_stale
+                  ? "bg-amber-950/50 text-amber-300 border-amber-700/60"
+                  : jobStatus.video_ready
+                  ? "bg-emerald-950/50 text-emerald-300 border-emerald-700/60"
+                  : "bg-slate-800 text-slate-300 border-slate-700"
+              }`}
+            >
+              {jobStatus.state === "running"
+                ? `GENERATING ${jobStatus.percent}%`
+                : jobStatus.video_stale
+                ? "REBUILD PENDING"
+                : jobStatus.video_ready
+                ? `VIDEO READY (${formatDuration(jobStatus.video_duration_sec)})`
+                : "READY"}
+            </span>
+          )}
         </div>
-
-        {bannerError && (
-          <div className="border border-red-800/80 bg-red-950/40 text-red-200 rounded-lg px-4 py-2.5 text-xs flex items-center justify-between">
-            <span>{bannerError}</span>
-            <button type="button" onClick={() => setBannerError(null)} className="text-red-300 hover:text-white font-mono">
-              Dismiss
-            </button>
-          </div>
-        )}
 
         {!cloudAiReady ? (
           <div className="border border-amber-800/70 bg-amber-950/30 rounded-xl p-6 flex items-center justify-between gap-4 flex-wrap">
             <div className="flex items-center gap-3">
               <Lock className="w-5 h-5 text-amber-400 shrink-0" />
               <div className="text-xs text-slate-200">
-                <strong>Locked:</strong> Save your Gemini and Deepgram API keys in the BYOK Vault to unlock PDF Narration.
+                <strong>Locked:</strong> Save your Gemini and Deepgram API keys in the BYOK Vault to unlock PDF Video Narration.
               </div>
             </div>
             <Link
@@ -500,7 +338,6 @@ export default function PdfStudioPage() {
         ) : !activeProject ? (
           /* LIBRARY & UPLOAD VIEW */
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            {/* Upload Card */}
             <form
               onSubmit={handleUpload}
               onDragOver={(e) => {
@@ -523,6 +360,12 @@ export default function PdfStudioPage() {
                 UPLOAD PDF DOCUMENT
               </div>
 
+              {errorMsg && (
+                <div className="border border-red-800/80 bg-red-950/40 text-red-200 rounded px-3 py-2 text-xs">
+                  {errorMsg}
+                </div>
+              )}
+
               <label className="block border border-dashed border-slate-700 hover:border-emerald-600 rounded-lg p-6 text-center cursor-pointer bg-[#0b0f17] transition">
                 <input
                   type="file"
@@ -535,19 +378,17 @@ export default function PdfStudioPage() {
                   {selectedFile ? selectedFile.name : "Drop PDF here or click to browse"}
                 </p>
                 <p className="text-[11px] text-slate-500 mt-1">
-                  .pdf up to 25 MB &bull; Lazy page-by-page extraction
+                  .pdf up to 50 MB &bull; Books, reports, manga &amp; scans
                 </p>
               </label>
 
               <div>
-                <label className="block text-[11px] font-mono text-slate-400 mb-1">
-                  Optional Title
-                </label>
+                <label className="block text-[11px] font-mono text-slate-400 mb-1">Optional Title</label>
                 <input
                   type="text"
                   value={uploadTitle}
                   onChange={(e) => setUploadTitle(e.target.value)}
-                  placeholder="e.g. Designing Data-Intensive Applications"
+                  placeholder="e.g. Solo Leveling Vol. 1 or System Design Notes"
                   className="w-full px-3 py-2 rounded-md bg-[#0b0f17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
                 />
               </div>
@@ -558,11 +399,10 @@ export default function PdfStudioPage() {
                 className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold transition"
               >
                 {uploading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UploadCloud className="w-3.5 h-3.5" />}
-                {uploading ? "Uploading PDF..." : "Upload & Open Reader"}
+                {uploading ? "Uploading PDF..." : "Upload & Open Studio"}
               </button>
             </form>
 
-            {/* Project Library */}
             <div className="lg:col-span-2 border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-4">
               <div className="flex items-center justify-between">
                 <div className="text-xs font-mono text-slate-400">YOUR PDF LIBRARY</div>
@@ -578,7 +418,7 @@ export default function PdfStudioPage() {
                 <div className="py-12 text-center space-y-2 border border-slate-800/80 rounded-lg bg-[#0b0f17]">
                   <BookOpen className="w-7 h-7 text-slate-500 mx-auto" />
                   <p className="text-xs text-slate-300">No PDFs uploaded yet.</p>
-                  <p className="text-[11px] text-slate-500">Upload a PDF on the left to launch the split-screen reader.</p>
+                  <p className="text-[11px] text-slate-500">Upload a PDF on the left to generate a narrated MP4 video.</p>
                 </div>
               ) : (
                 <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -590,7 +430,7 @@ export default function PdfStudioPage() {
                       <div className="space-y-1">
                         <h3 className="text-sm font-semibold text-slate-100 line-clamp-1">{p.title}</h3>
                         <p className="text-[11px] font-mono text-slate-400">
-                          {p.page_count} pages &bull; {p.generated_pages_count} / {p.page_count} audio cached
+                          {p.page_count} pages &bull; {p.generated_pages_count} narrated
                         </p>
                       </div>
                       <div className="flex items-center justify-between gap-2 pt-1">
@@ -599,8 +439,8 @@ export default function PdfStudioPage() {
                           onClick={() => openProject(p.id)}
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition"
                         >
-                          <BookOpen className="w-3.5 h-3.5" />
-                          Open Reader
+                          <Film className="w-3.5 h-3.5" />
+                          Open
                         </button>
                         <button
                           type="button"
@@ -618,303 +458,207 @@ export default function PdfStudioPage() {
             </div>
           </div>
         ) : (
-          /* SPLIT-SCREEN READER WORKSPACE */
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-            {/* LEFT PANE: PDF.js Canvas */}
-            <PdfCanvasViewer
-              projectId={activeProject.id}
-              pageNumber={pageNumber}
-              pageCount={activeProject.page_count}
-              onPageChange={handlePageChange}
-            />
+          /* SELECTED PROJECT — VIDEO-FIRST WORKSPACE */
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
+            {/* Setup & Progress Card */}
+            <div className="border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-4">
+              <div className="text-xs font-mono font-semibold text-emerald-400">VIDEO GENERATION SETUP</div>
 
-            {/* RIGHT PANE: Narration Console */}
-            <div className="border border-slate-800 bg-[#111827] rounded-xl flex flex-col overflow-hidden">
-              {/* Engine & Voice Controls */}
-              <div className="p-4 border-b border-slate-800 space-y-3 bg-[#0d1320]">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <span className="text-xs font-mono text-emerald-400">NARRATION ENGINE</span>
-                  <div className="inline-flex rounded-md border border-slate-700 bg-[#0b0f17] p-0.5 text-[11px]">
-                    <button
-                      type="button"
-                      onClick={() => handleEngineChange("gemini_flash")}
-                      className={`px-2.5 py-1 rounded transition ${
-                        engineMode === "gemini_flash"
-                          ? "bg-emerald-600 text-white font-medium"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      Gemini 3.8 Flash
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleEngineChange("gemini_lite")}
-                      className={`px-2.5 py-1 rounded transition ${
-                        engineMode === "gemini_lite"
-                          ? "bg-emerald-600 text-white font-medium"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      Gemini 3.8 Lite
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleEngineChange("deepgram_flux")}
-                      className={`px-2.5 py-1 rounded transition ${
-                        engineMode === "deepgram_flux"
-                          ? "bg-sky-600 text-white font-medium"
-                          : "text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      Deepgram Flux
-                    </button>
-                  </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div>
+                  <label className="block text-[10px] font-mono text-slate-400 mb-1">From Page</label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={activeProject.page_count}
+                    disabled={isRunning}
+                    value={startPage}
+                    onChange={(e) => setStartPage(Math.max(1, Number(e.target.value) || 1))}
+                    className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
+                  />
                 </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-[11px] font-mono text-slate-400 mb-1">Voice</label>
-                    <select
-                      value={effectiveVoiceId}
-                      onChange={(e) => setVoiceId(e.target.value)}
-                      className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-                    >
-                      {activeVoiceOptions.map((v) => (
-                        <option key={v.id} value={v.id}>
-                          {v.name} — {v.trait}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {engineMode === "deepgram_flux" ? (
-                    <div>
-                      <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 mb-1">
-                        <span>Expressivity Dial</span>
-                        <span className="text-sky-300">{expressivity > 0 ? `+${expressivity}` : expressivity}</span>
-                      </div>
-                      <input
-                        type="range"
-                        min={-2}
-                        max={2}
-                        step={1}
-                        value={expressivity}
-                        onChange={(e) => setExpressivity(Number(e.target.value))}
-                        className="w-full accent-sky-500"
-                      />
-                    </div>
-                  ) : (
-                    <div>
-                      <div className="flex items-center justify-between text-[11px] font-mono text-slate-400 mb-1">
-                        <span>Acting Style (speech_metadata)</span>
-                        <label className="inline-flex items-center gap-1 text-[10px] text-slate-300 cursor-pointer">
-                          <input
-                            type="checkbox"
-                            checked={emotionalCues}
-                            onChange={(e) => setEmotionalCues(e.target.checked)}
-                            className="accent-emerald-500"
-                          />
-                          Inline cues
-                        </label>
-                      </div>
-                      <input
-                        type="text"
-                        value={emotionStyle}
-                        onChange={(e) => setEmotionStyle(e.target.value)}
-                        className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
-                      />
-                    </div>
-                  )}
+                <div>
+                  <label className="block text-[10px] font-mono text-slate-400 mb-1">To Page</label>
+                  <input
+                    type="number"
+                    min={startPage}
+                    max={activeProject.page_count}
+                    disabled={isRunning}
+                    value={endPage}
+                    onChange={(e) => setEndPage(Math.min(activeProject.page_count, Number(e.target.value) || activeProject.page_count))}
+                    className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
+                  />
                 </div>
-
-                {engineMode !== "deepgram_flux" && (
-                  <div className="flex flex-wrap gap-1.5">
-                    {STYLE_PRESETS.map((preset) => (
-                      <button
-                        key={preset}
-                        type="button"
-                        onClick={() => setEmotionStyle(preset)}
-                        className={`px-2 py-0.5 rounded text-[10px] border transition ${
-                          emotionStyle === preset
-                            ? "border-emerald-600 bg-emerald-950/50 text-emerald-300"
-                            : "border-slate-800 bg-[#0b0f17] text-slate-400 hover:text-slate-200"
-                        }`}
-                      >
-                        {preset}
-                      </button>
-                    ))}
-                  </div>
-                )}
               </div>
 
-              {/* Script Actions + Editable Textarea */}
-              <div className="p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={preparingScript || loadingPage}
-                      onClick={handlePrepareScript}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-xs text-slate-200 transition"
-                    >
-                      {preparingScript ? <Loader2 className="w-3.5 h-3.5 animate-spin text-emerald-400" /> : <Sparkles className="w-3.5 h-3.5 text-emerald-400" />}
-                      Prepare Script (Gemini)
-                    </button>
+              <div>
+                <label className="block text-[10px] font-mono text-slate-400 mb-1">Reading Mode</label>
+                <select
+                  disabled={isRunning}
+                  value={mode}
+                  onChange={(e) => setMode(e.target.value as NarrationMode)}
+                  className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+                >
+                  <option value="auto">Auto (Clean text or Gemini Vision)</option>
+                  <option value="exact">Exact (Word-for-word Q&amp;A / Reports)</option>
+                  <option value="clean">Clean (Audiobook flow)</option>
+                  <option value="manga">Manga / Scan (Gemini Vision)</option>
+                </select>
+              </div>
 
+              <div>
+                <label className="block text-[10px] font-mono text-slate-400 mb-1">Deepgram Flux Voice</label>
+                <select
+                  disabled={isRunning}
+                  value={voiceId}
+                  onChange={(e) => setVoiceId(e.target.value)}
+                  className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                >
+                  {deepgramVoices.map((v) => (
+                    <option key={v.id} value={v.id}>
+                      {v.name} — {v.trait}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div>
+                <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 mb-1">
+                  <span>Expressivity</span>
+                  <span className="text-sky-300">
+                    {EXPRESSIVITY_TICKS.find((t) => t.value === expressivity)?.label}
+                  </span>
+                </div>
+                <div className="grid grid-cols-5 gap-1">
+                  {EXPRESSIVITY_TICKS.map((tick) => (
                     <button
+                      key={tick.value}
                       type="button"
-                      disabled={savingScript || !scriptDirty}
-                      onClick={() => handleSaveScript(false)}
-                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-xs text-slate-200 transition"
+                      disabled={isRunning}
+                      onClick={() => setExpressivity(tick.value)}
+                      className={`py-1 rounded text-[10px] font-mono border transition ${
+                        expressivity === tick.value
+                          ? "border-sky-500 bg-sky-600/25 text-sky-200 font-semibold"
+                          : "border-slate-800 bg-[#0b0f17] text-slate-400 hover:text-slate-200"
+                      }`}
                     >
-                      {savingScript ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Save className="w-3.5 h-3.5" />}
-                      Save Edits
+                      {tick.label}
                     </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Compact Progress Bar inside card */}
+              {isRunning && jobStatus && (
+                <div className="border border-sky-800/60 bg-[#0b0f17] rounded-lg p-3 space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px]">
+                    <span className="inline-flex items-center gap-1.5 text-sky-300 font-medium truncate">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                      <span className="truncate">{jobStatus.stage}</span>
+                    </span>
+                    <span className="font-mono text-sky-400 shrink-0">{jobStatus.percent}%</span>
                   </div>
+                  <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                    <div
+                      className="h-full bg-sky-500 transition-all duration-300"
+                      style={{ width: `${jobStatus.percent}%` }}
+                    />
+                  </div>
+                </div>
+              )}
 
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      disabled={generatingAudio || loadingPage}
-                      onClick={() => handleGenerateAndPlay(false)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold transition"
-                    >
-                      {generatingAudio ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Volume2 className="w-3.5 h-3.5" />}
-                      {pageData?.audio_url ? "Play Cached" : "Generate & Play"}
-                    </button>
+              {errorMsg && (
+                <div className="border border-red-800/80 bg-red-950/40 text-red-200 rounded-lg px-3 py-2 text-xs flex items-center justify-between gap-2">
+                  <span>{errorMsg}</span>
+                  <button type="button" onClick={() => setErrorMsg(null)} className="text-red-300 hover:text-white font-mono shrink-0">
+                    Dismiss
+                  </button>
+                </div>
+              )}
 
-                    {pageData?.audio_url && (
-                      <button
-                        type="button"
-                        disabled={generatingAudio}
-                        onClick={() => handleGenerateAndPlay(true)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-xs text-slate-300 transition"
-                        title="Regenerate audio with current script/voice"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        Regenerate
-                      </button>
+              <button
+                type="button"
+                disabled={isRunning}
+                onClick={() => handleGenerateVideo(false)}
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold transition"
+              >
+                {isRunning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
+                {isRunning ? "Generating Video..." : "Generate Video"}
+              </button>
+            </div>
+
+            {/* Video Result Area */}
+            <div className="lg:col-span-2 border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-4">
+              {videoReady ? (
+                <>
+                  <div className="flex items-center justify-between flex-wrap gap-2">
+                    <span className="text-xs font-mono text-emerald-400">GENERATED NARRATION VIDEO (1280x720 MP4)</span>
+                    {jobStatus?.model_used && (
+                      <span className="text-[11px] font-mono text-slate-400">
+                        Reader: {jobStatus.model_used}
+                      </span>
                     )}
                   </div>
-                </div>
 
-                {loadingPage ? (
-                  <div className="h-56 flex items-center justify-center gap-2 text-xs text-slate-400 border border-slate-800 rounded-lg bg-[#0b0f17]">
-                    <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
-                    Extracting Page {pageNumber}...
-                  </div>
-                ) : (
-                  <textarea
-                    value={scriptDraft}
-                    onChange={(e) => {
-                      setScriptDraft(e.target.value);
-                      setScriptDirty(true);
-                    }}
-                    rows={11}
-                    placeholder="Narration script for this page..."
-                    className="w-full p-3 rounded-lg bg-[#0b0f17] border border-slate-800 focus:border-emerald-500 focus:outline-none text-xs leading-relaxed text-slate-200 font-mono resize-y"
+                  <video
+                    key={videoVersion}
+                    controls
+                    playsInline
+                    src={`/api/pdf/projects/${activeProject.id}/video?t=${videoVersion}`}
+                    className="w-full max-h-[60vh] rounded-lg bg-black border border-slate-800"
                   />
-                )}
 
-                {/* Collapsible Raw Extracted Text */}
-                <div className="border border-slate-800 rounded-lg bg-[#0b0f17]">
-                  <button
-                    type="button"
-                    onClick={() => setShowRawText((v) => !v)}
-                    className="w-full px-3 py-2 flex items-center justify-between text-[11px] font-mono text-slate-400 hover:text-slate-200"
-                  >
-                    <span>RAW EXTRACTED TEXT (PyMuPDF)</span>
-                    {showRawText ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-                  </button>
-                  {showRawText && (
-                    <pre className="px-3 pb-3 text-[11px] text-slate-400 whitespace-pre-wrap max-h-40 overflow-auto border-t border-slate-800/80 pt-2">
-                      {pageData?.raw_text || "No extracted text."}
-                    </pre>
-                  )}
-                </div>
-              </div>
+                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                    <Link
+                      href={`/studio/pdf/${activeProject.id}/edit`}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition"
+                    >
+                      <Pencil className="w-3.5 h-3.5" />
+                      Edit Generation
+                    </Link>
 
-              {/* Sticky Bottom Playback Bar */}
-              <div className="mt-auto border-t border-slate-800 bg-[#0d1320] p-4 space-y-3">
-                <audio
-                  ref={audioRef}
-                  src={audioSrc || undefined}
-                  onTimeUpdate={(e) => setCurrentTime(e.currentTarget.currentTime)}
-                  onLoadedMetadata={(e) => setDuration(e.currentTarget.duration || pageData?.duration_sec || 0)}
-                  onEnded={handleAudioEnded}
-                  onPause={() => setIsPlaying(false)}
-                  onPlay={() => setIsPlaying(true)}
-                />
+                    <a
+                      href={`/api/pdf/projects/${activeProject.id}/video?download=1`}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-100 text-xs font-medium transition"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Download MP4
+                    </a>
 
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={togglePlayPause}
-                    disabled={generatingAudio}
-                    className="w-9 h-9 rounded-full bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white flex items-center justify-center shrink-0 transition"
-                    title={isPlaying ? "Pause" : "Play"}
-                  >
-                    {isPlaying ? <Pause className="w-4 h-4" /> : <Play className="w-4 h-4 ml-0.5" />}
-                  </button>
+                    {jobStatus?.video_stale && (
+                      <button
+                        type="button"
+                        disabled={isRunning}
+                        onClick={handleRebuildVideo}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition"
+                      >
+                        <RefreshCw className="w-3.5 h-3.5" />
+                        Rebuild Video
+                      </button>
+                    )}
 
-                  <div className="flex-1 space-y-1">
-                    <input
-                      type="range"
-                      min={0}
-                      max={duration || 1}
-                      step={0.1}
-                      value={Math.min(currentTime, duration || 1)}
-                      disabled={!audioSrc}
-                      onChange={(e) => {
-                        const val = Number(e.target.value);
-                        setCurrentTime(val);
-                        if (audioRef.current) audioRef.current.currentTime = val;
-                      }}
-                      className="w-full accent-emerald-500"
-                    />
-                    <div className="flex items-center justify-between text-[10px] font-mono text-slate-400">
-                      <span>{formatTime(currentTime)}</span>
-                      <span>{audioSrc ? formatTime(duration) : "Not synthesized yet"}</span>
-                    </div>
+                    <button
+                      type="button"
+                      disabled={isRunning}
+                      onClick={() => handleGenerateVideo(true)}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-slate-300 text-xs transition ml-auto"
+                    >
+                      <RefreshCw className="w-3.5 h-3.5" />
+                      Generate New
+                    </button>
                   </div>
-
-                  <select
-                    value={playbackRate}
-                    onChange={(e) => setPlaybackRate(Number(e.target.value))}
-                    className="px-2 py-1 rounded bg-[#0b0f17] border border-slate-700 text-[11px] font-mono text-slate-200"
-                    title="Playback speed"
-                  >
-                    {[0.8, 1.0, 1.15, 1.25, 1.5].map((r) => (
-                      <option key={r} value={r}>
-                        {r}x
-                      </option>
-                    ))}
-                  </select>
+                </>
+              ) : (
+                <div className="py-20 text-center space-y-2.5 border border-dashed border-slate-800 rounded-lg bg-[#0b0f17]">
+                  <Film className="w-9 h-9 text-slate-500 mx-auto" />
+                  <p className="text-sm font-medium text-slate-200">
+                    {isRunning ? "Building your narrated video..." : "No video generated yet"}
+                  </p>
+                  <p className="text-xs text-slate-400 max-w-md mx-auto">
+                    Choose a page range and Deepgram Flux voice on the left, then click <strong>Generate Video</strong> to render all pages into one playable MP4.
+                  </p>
                 </div>
-
-                <div className="flex flex-wrap items-center justify-between gap-3 text-[11px] text-slate-300">
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={autoAdvance}
-                      onChange={(e) => setAutoAdvance(e.target.checked)}
-                      className="accent-emerald-500"
-                    />
-                    Auto-advance to next page
-                  </label>
-
-                  <label className="inline-flex items-center gap-1.5 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={prefetchEnabled}
-                      onChange={(e) => setPrefetchEnabled(e.target.checked)}
-                      className="accent-emerald-500"
-                    />
-                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                    Prefetch Page N+1 in background
-                  </label>
-                </div>
-              </div>
+              )}
             </div>
           </div>
         )}

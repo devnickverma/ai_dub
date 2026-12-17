@@ -86,6 +86,46 @@ def get_audio_path(user_id: str, project_id: str, page_number: int) -> Path:
     return path
 
 
+def get_page_clip_path(user_id: str, project_id: str, page_number: int, must_exist: bool = False) -> Path:
+    """Resolve path for a per-page rendered MP4 clip."""
+    if page_number < 1:
+        raise HTTPException(status_code=400, detail="Page number must be >= 1.")
+    proj_dir = _project_dir(user_id, project_id)
+    clips_dir = _safe_join(proj_dir, "clips")
+    clips_dir.mkdir(parents=True, exist_ok=True)
+    path = _safe_join(clips_dir, f"page_{page_number:04d}.mp4")
+    if must_exist and not path.is_file():
+        raise HTTPException(status_code=404, detail="Page video clip not found.")
+    return path
+
+
+def get_final_video_path(user_id: str, project_id: str, must_exist: bool = False) -> Path:
+    """Resolve path for the stitched final.mp4 video."""
+    proj_dir = _project_dir(user_id, project_id)
+    path = _safe_join(proj_dir, "final.mp4")
+    if must_exist and not path.is_file():
+        raise HTTPException(status_code=404, detail="Final video has not been generated yet.")
+    return path
+
+
+def get_project_work_dir(user_id: str, project_id: str) -> Path:
+    """Resolve and ensure a temporary work directory for FFmpeg stitching."""
+    proj_dir = _project_dir(user_id, project_id)
+    work_dir = _safe_join(proj_dir, "work")
+    work_dir.mkdir(parents=True, exist_ok=True)
+    return work_dir
+
+
+def get_page_preview_image_path(user_id: str, project_id: str, page_number: int) -> Path:
+    """Resolve path for cached lightweight JPEG preview image."""
+    if page_number < 1:
+        raise HTTPException(status_code=400, detail="Page number must be >= 1.")
+    proj_dir = _project_dir(user_id, project_id)
+    prev_dir = _safe_join(proj_dir, "previews")
+    prev_dir.mkdir(parents=True, exist_ok=True)
+    return _safe_join(prev_dir, f"page_{page_number:04d}.jpg")
+
+
 def delete_project_files(user_id: str, project_id: str) -> None:
     """Remove all stored files for a project."""
     uid = _validate_uuid(user_id, "user")

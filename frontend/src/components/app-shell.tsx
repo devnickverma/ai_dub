@@ -95,7 +95,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           })}
         </nav>
 
-        <div className="p-3 border-t border-slate-800 space-y-2 text-[11px] font-mono">
+        <div className="p-3 pb-14 border-t border-slate-800 space-y-2 text-[11px] font-mono">
           <div className="flex items-center justify-between text-slate-400">
             <span>API Health</span>
             <span

@@ -73,6 +73,7 @@ export interface VoiceOptionOut {
 export interface PdfVoicesOut {
   preferred_tts_provider: string;
   gemini_models: string[];
+  fallback_text_models: string[];
   gemini_voices: VoiceOptionOut[];
   deepgram_voices: VoiceOptionOut[];
 }
@@ -109,6 +110,8 @@ export interface PdfPageOut {
   page_number: number;
   page_count: number;
   raw_text: string;
+  has_text: boolean;
+  is_image_based: boolean;
   narration_script: string | null;
   emotion_style: string | null;
   voice_id: string | null;
@@ -116,6 +119,45 @@ export interface PdfPageOut {
   duration_sec: number | null;
   status: string;
   cached: boolean;
+  model_used?: string | null;
+  fallback_attempts?: { model: string; status: string; reason?: string }[];
+}
+
+export interface PdfPageStatusOut {
+  page_number: number;
+  status: string;
+  duration_sec: number | null;
+  prev_duration_sec?: number | null;
+  has_audio: boolean;
+  skipped: boolean;
+  skip_reason?: string | null;
+  last_prompt: string | null;
+  voice_id: string | null;
+  expressivity: number;
+  speed: number;
+  model_used: string | null;
+  dg_breaks_applied?: number | null;
+  script_chars?: number | null;
+  updated_at?: string | null;
+  message?: string | null;
+}
+
+export interface PdfJobStatusOut {
+  project_id: string;
+  state: "idle" | "running" | "completed" | "failed";
+  stage: string;
+  current_page: number;
+  total_pages: number;
+  start_page: number;
+  end_page: number;
+  percent: number;
+  model_used: string | null;
+  video_ready: boolean;
+  video_stale: boolean;
+  video_duration_sec: number | null;
+  video_updated_at: string | null;
+  error: string | null;
+  pages: PdfPageStatusOut[];
 }
 
 export class ApiError extends Error {
@@ -139,14 +181,21 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
     try {
-      const data = await res.json();
-      if (typeof data?.detail === "string") {
-        detail = data.detail;
-      } else if (Array.isArray(data?.detail) && data.detail[0]?.msg) {
-        detail = data.detail[0].msg;
+      const text = await res.text();
+      if (text) {
+        try {
+          const data = JSON.parse(text);
+          if (typeof data?.detail === "string") {
+            detail = data.detail;
+          } else if (Array.isArray(data?.detail) && data.detail[0]?.msg) {
+            detail = data.detail[0].msg;
+          }
+        } catch {
+          detail = `${detail}: ${text.slice(0, 200)}`;
+        }
       }
     } catch {
-      // ignore JSON parse failure
+      // ignore body read failure
     }
     throw new ApiError(res.status, detail);
   }
@@ -218,10 +267,17 @@ export const api = {
     if (!res.ok) {
       let detail = `Upload failed (${res.status})`;
       try {
-        const data = await res.json();
-        if (typeof data?.detail === "string") detail = data.detail;
+        const text = await res.text();
+        if (text) {
+          try {
+            const data = JSON.parse(text);
+            if (typeof data?.detail === "string") detail = data.detail;
+          } catch {
+            detail = `${detail}: ${text.slice(0, 200)}`;
+          }
+        }
       } catch {
-        // ignore
+        // ignore body read failure
       }
       throw new ApiError(res.status, detail);
     }
@@ -237,7 +293,12 @@ export const api = {
   preparePdfPageScript: (
     projectId: string,
     pageNumber: number,
-    payload: { emotional_cues: boolean; tone_hint?: string }
+    payload: {
+      mode?: "auto" | "exact" | "clean" | "manga";
+      emotional_cues: boolean;
+      tone_hint?: string;
+      preferred_text_model?: string;
+    }
   ) =>
     request<PdfPageOut>(`/api/pdf/projects/${projectId}/pages/${pageNumber}/script`, {
       method: "POST",
@@ -276,5 +337,55 @@ export const api = {
     request<PdfPageOut>(`/api/pdf/projects/${projectId}/pages/${pageNumber}/narrate`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  generatePdfVideo: (
+    projectId: string,
+    payload: {
+      start_page?: number;
+      end_page?: number;
+      voice_id?: string;
+      expressivity?: number;
+      speed?: number;
+      mode?: "auto" | "exact" | "clean" | "manga";
+      force_regenerate?: boolean;
+    }
+  ) =>
+    request<PdfJobStatusOut>(`/api/pdf/projects/${projectId}/generate`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getPdfProjectStatus: (projectId: string) =>
+    request<PdfJobStatusOut>(`/api/pdf/projects/${projectId}/status`, { cache: "no-store" }),
+
+  regeneratePdfPage: (
+    projectId: string,
+    pageNumber: number,
+    payload: {
+      instruction: string;
+      voice_id?: string;
+      expressivity?: number;
+      speed?: number;
+    }
+  ) =>
+    request<PdfPageStatusOut>(`/api/pdf/projects/${projectId}/pages/${pageNumber}/regenerate`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  toggleSkipPdfPage: (
+    projectId: string,
+    pageNumber: number,
+    payload: { skipped: boolean; skip_reason?: string }
+  ) =>
+    request<PdfPageStatusOut>(`/api/pdf/projects/${projectId}/pages/${pageNumber}/skip`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  rebuildPdfVideo: (projectId: string) =>
+    request<PdfJobStatusOut>(`/api/pdf/projects/${projectId}/video/rebuild`, {
+      method: "POST",
     }),
 };

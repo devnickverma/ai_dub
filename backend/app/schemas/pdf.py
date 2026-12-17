@@ -15,6 +15,7 @@ class VoiceOptionOut(BaseModel):
 class PdfVoicesOut(BaseModel):
     preferred_tts_provider: str
     gemini_models: list[str]
+    fallback_text_models: list[str] = []
     gemini_voices: list[VoiceOptionOut]
     deepgram_voices: list[VoiceOptionOut]
 
@@ -51,6 +52,8 @@ class PdfPageOut(BaseModel):
     page_number: int
     page_count: int
     raw_text: str
+    has_text: bool = True
+    is_image_based: bool = False
     narration_script: Optional[str] = None
     emotion_style: Optional[str] = None
     voice_id: Optional[str] = None
@@ -58,11 +61,15 @@ class PdfPageOut(BaseModel):
     duration_sec: Optional[float] = None
     status: str
     cached: bool = False
+    model_used: Optional[str] = None
+    fallback_attempts: list[dict[str, str]] = []
 
 
 class PrepareScriptRequest(BaseModel):
+    mode: Literal["auto", "exact", "clean", "manga"] = "auto"
     emotional_cues: bool = True
     tone_hint: Optional[str] = Field(default=None, max_length=255)
+    preferred_text_model: str = "auto"
 
 
 class UpdateScriptRequest(BaseModel):
@@ -81,3 +88,62 @@ class NarratePageRequest(BaseModel):
     expressivity: Optional[int] = Field(default=None, ge=-2, le=2)
     emotional_cues: bool = True
     force_regenerate: bool = False
+
+
+class GenerateVideoRequest(BaseModel):
+    start_page: Optional[int] = Field(default=None, ge=1)
+    end_page: Optional[int] = Field(default=None, ge=1)
+    voice_id: str = "flux-haley-en"
+    expressivity: Optional[int] = Field(default=None, ge=-2, le=2)
+    speed: float = Field(default=1.0, ge=0.5, le=1.5)
+    mode: Literal["auto", "exact", "clean", "manga"] = "auto"
+    force_regenerate: bool = False
+
+
+class RegeneratePageRequest(BaseModel):
+    instruction: str = Field(..., min_length=1, max_length=1000)
+    voice_id: Optional[str] = None
+    expressivity: Optional[int] = Field(default=None, ge=-2, le=2)
+    speed: Optional[float] = Field(default=None, ge=0.5, le=1.5)
+
+
+class ToggleSkipPageRequest(BaseModel):
+    skipped: bool
+    skip_reason: Optional[str] = Field(default=None, max_length=255)
+
+
+class PdfPageStatusOut(BaseModel):
+    page_number: int
+    status: str
+    duration_sec: Optional[float] = None
+    prev_duration_sec: Optional[float] = None
+    has_audio: bool = False
+    skipped: bool = False
+    skip_reason: Optional[str] = None
+    last_prompt: Optional[str] = None
+    voice_id: Optional[str] = None
+    expressivity: int = 0
+    speed: float = 1.0
+    model_used: Optional[str] = None
+    dg_breaks_applied: Optional[int] = None
+    script_chars: Optional[int] = None
+    updated_at: Optional[datetime] = None
+    message: Optional[str] = None
+
+
+class PdfJobStatusOut(BaseModel):
+    project_id: str
+    state: Literal["idle", "running", "completed", "failed"] = "idle"
+    stage: str = "idle"
+    current_page: int = 0
+    total_pages: int = 0
+    start_page: int = 1
+    end_page: int = 1
+    percent: int = 0
+    model_used: Optional[str] = None
+    video_ready: bool = False
+    video_stale: bool = False
+    video_duration_sec: Optional[float] = None
+    video_updated_at: Optional[datetime] = None
+    error: Optional[str] = None
+    pages: list[PdfPageStatusOut] = []
