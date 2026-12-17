@@ -34,8 +34,14 @@ checkpoints/
 .env.*
 .env.local
 backend/.env
+frontend/.env.local
 !.env.example
 !backend/.env.example
+!frontend/.env.example
+
+# Frontend build artifacts
+frontend/node_modules/
+frontend/.next/
 
 # OS / IDE clutter
 .DS_Store
