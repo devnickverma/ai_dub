@@ -1,0 +1,85 @@
+"""Email/password authentication endpoints."""
+
+from fastapi import APIRouter, Depends, HTTPException, Response
+from sqlalchemy.orm import Session
+
+from app.core.database import get_db
+from app.core.security import (
+    clear_session_cookie,
+    create_access_token,
+    get_current_user,
+    hash_password,
+    set_session_cookie,
+    verify_password,
+)
+from app.models.entities import User, UserIntegration
+from app.schemas.auth import LoginRequest, RegisterRequest, UserOut
+
+router = APIRouter(prefix="/api/auth", tags=["auth"])
+
+
+def _user_out(user: User) -> UserOut:
+    integ = user.integration
+    cloud_ai_ready = bool(integ and integ.gemini_key_encrypted and integ.deepgram_key_encrypted)
+    voice_cloning_ready = bool(integ and integ.indextts_url and integ.indextts_token_encrypted)
+    return UserOut(
+        id=str(user.id),
+        username=user.username,
+        email=user.email,
+        role=user.role,
+        created_at=user.created_at,
+        cloud_ai_ready=cloud_ai_ready,
+        voice_cloning_ready=voice_cloning_ready,
+    )
+
+
+@router.post("/register", response_model=UserOut)
+def register(req: RegisterRequest, response: Response, db: Session = Depends(get_db)) -> UserOut:
+    email = req.email.strip().lower()
+    username = req.username.strip()
+
+    if db.query(User).filter(User.email == email).first():
+        raise HTTPException(status_code=409, detail="Email is already registered.")
+    if db.query(User).filter(User.username == username).first():
+        raise HTTPException(status_code=409, detail="Username is already taken.")
+
+    is_first = db.query(User).count() == 0
+    user = User(
+        username=username,
+        email=email,
+        password_hash=hash_password(req.password),
+        role="owner" if is_first else "member",
+    )
+    db.add(user)
+    db.flush()
+
+    db.add(UserIntegration(user_id=user.id))
+    db.commit()
+    db.refresh(user)
+
+    token = create_access_token(user)
+    set_session_cookie(response, token)
+    return _user_out(user)
+
+
+@router.post("/login", response_model=UserOut)
+def login(req: LoginRequest, response: Response, db: Session = Depends(get_db)) -> UserOut:
+    email = req.email.strip().lower()
+    user = db.query(User).filter(User.email == email).first()
+    if user is None or not verify_password(req.password, user.password_hash):
+        raise HTTPException(status_code=401, detail="Invalid email or password.")
+
+    token = create_access_token(user)
+    set_session_cookie(response, token)
+    return _user_out(user)
+
+
+@router.post("/logout")
+def logout(response: Response) -> dict[str, bool]:
+    clear_session_cookie(response)
+    return {"logged_out": True}
+
+
+@router.get("/me", response_model=UserOut)
+def me(current_user: User = Depends(get_current_user)) -> UserOut:
+    return _user_out(current_user)

@@ -32,6 +32,10 @@ checkpoints/
 # Secrets & environment
 .env
 .env.*
+.env.local
+backend/.env
+!.env.example
+!backend/.env.example
 
 # OS / IDE clutter
 .DS_Store

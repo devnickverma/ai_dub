@@ -1,0 +1,86 @@
+"""bcrypt password hashing and HTTP-only JWT session authentication."""
+
+import os
+from datetime import datetime, timedelta, timezone
+from typing import Any, Optional
+
+import bcrypt
+import jwt
+from fastapi import Depends, HTTPException, Request, Response
+from sqlalchemy.orm import Session
+
+from app.core.config import settings
+from app.core.database import get_db
+from app.models.entities import User
+
+COOKIE_NAME = "saas_session"
+JWT_ALGORITHM = "HS256"
+TOKEN_EXPIRE_HOURS = 24 * 7
+
+
+def _jwt_secret() -> str:
+    return os.environ.get("JWT_SECRET") or settings.JWT_SECRET
+
+
+def hash_password(password: str) -> str:
+    return bcrypt.hashpw(password.encode("utf-8")[:72], bcrypt.gensalt()).decode("utf-8")
+
+
+def verify_password(password: str, password_hash: str) -> bool:
+    try:
+        return bcrypt.checkpw(password.encode("utf-8")[:72], password_hash.encode("utf-8"))
+    except Exception:
+        return False
+
+
+def create_access_token(user: User) -> str:
+    now = datetime.now(timezone.utc)
+    payload = {
+        "sub": str(user.id),
+        "username": user.username,
+        "role": user.role,
+        "iat": int(now.timestamp()),
+        "exp": int((now + timedelta(hours=TOKEN_EXPIRE_HOURS)).timestamp()),
+    }
+    return jwt.encode(payload, _jwt_secret(), algorithm=JWT_ALGORITHM)
+
+
+def decode_access_token(token: str) -> dict[str, Any]:
+    return jwt.decode(token, _jwt_secret(), algorithms=[JWT_ALGORITHM])
+
+
+def set_session_cookie(response: Response, token: str) -> None:
+    response.set_cookie(
+        key=COOKIE_NAME,
+        value=token,
+        httponly=True,
+        samesite="lax",
+        secure=settings.COOKIE_SECURE,
+        max_age=TOKEN_EXPIRE_HOURS * 3600,
+        path="/",
+    )
+
+
+def clear_session_cookie(response: Response) -> None:
+    response.delete_cookie(key=COOKIE_NAME, path="/")
+
+
+def get_current_user_optional(request: Request, db: Session = Depends(get_db)) -> Optional[User]:
+    token = request.cookies.get(COOKIE_NAME)
+    if not token:
+        return None
+    try:
+        payload = decode_access_token(token)
+        user_id = str(payload.get("sub", ""))
+    except Exception:
+        return None
+    if not user_id:
+        return None
+    return db.query(User).filter(User.id == user_id).first()
+
+
+def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
+    user = get_current_user_optional(request, db)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Authentication required.")
+    return user
