@@ -8,7 +8,7 @@ from pydantic import BaseModel, EmailStr
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_current_user, is_verified_gmail, normalize_gmail
+from app.core.security import get_verified_user, is_verified_gmail, normalize_gmail
 from app.models.entities import Project, ProjectShare, User
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
@@ -32,7 +32,7 @@ def share_project(
     project_id: str,
     req: ProjectShareRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> ProjectShareOut:
     if not current_user.is_email_verified:
         raise HTTPException(status_code=403, detail="Email OTP verification required before sharing.")
@@ -85,7 +85,7 @@ def share_project(
 def list_project_shares(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> list[ProjectShareOut]:
     project = (
         db.query(Project)

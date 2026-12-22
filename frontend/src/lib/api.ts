@@ -11,7 +11,10 @@ export interface UserOut {
   email: string;
   role: string;
   is_email_verified: boolean;
+  requires_verification?: boolean;
   email_verified_at?: string | null;
+  delivery_mode?: string | null;
+  dev_otp?: string | null;
   created_at: string;
   cloud_ai_ready: boolean;
   voice_cloning_ready: boolean;

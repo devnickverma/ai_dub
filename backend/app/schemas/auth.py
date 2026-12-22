@@ -23,7 +23,10 @@ class UserOut(BaseModel):
     email: str
     role: str
     is_email_verified: bool = False
+    requires_verification: bool = False
     email_verified_at: Optional[datetime] = None
+    delivery_mode: Optional[str] = None
+    dev_otp: Optional[str] = None
     created_at: datetime
     cloud_ai_ready: bool = False
     voice_cloning_ready: bool = False

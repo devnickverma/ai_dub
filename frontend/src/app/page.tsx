@@ -1,11 +1,20 @@
 "use client";
 
+import { useEffect } from "react";
 import Link from "next/link";
+import { useRouter } from "next/navigation";
 import { ArrowRight, BookOpen, Cpu, Film, Lock, ShieldCheck, Sparkles, Volume2 } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
 
 export default function LandingPage() {
   const { user, loading } = useAuth();
+  const router = useRouter();
+
+  useEffect(() => {
+    if (!loading && user && !user.is_email_verified) {
+      router.replace("/verify-otp");
+    }
+  }, [loading, user, router]);
 
   return (
     <div className="min-h-screen bg-[#0b0f17] text-slate-100 flex flex-col">
@@ -24,10 +33,10 @@ export default function LandingPage() {
         <div className="flex items-center gap-3">
           {!loading && user ? (
             <Link
-              href="/dashboard"
+              href={user.is_email_verified ? "/dashboard" : "/verify-otp"}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition"
             >
-              Open Dashboard
+              {user.is_email_verified ? "Open Dashboard" : "Complete OTP Verification"}
               <ArrowRight className="w-3.5 h-3.5" />
             </Link>
           ) : (

@@ -13,7 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.core.crypto import decrypt_secret
 from app.core.database import SessionLocal, get_db
-from app.core.security import get_current_user
+from app.core.security import get_verified_user
 from app.models.entities import PdfPage, Project, ScriptSegment, UsageLog, User, UserIntegration
 from app.schemas.pdf import (
     DocProfileSummaryOut,
@@ -827,7 +827,7 @@ async def _run_rebuild_video_job(
 @router.get("/voices", response_model=PdfVoicesOut)
 def get_pdf_voices(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfVoicesOut:
     integ = _get_user_integration(db, current_user)
     preferred = integ.preferred_tts_provider if integ else "deepgram_flux"
@@ -845,7 +845,7 @@ async def create_pdf_project(
     file: UploadFile = File(...),
     title: Optional[str] = Form(default=None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfProjectSummaryOut:
     data = await file.read()
     page_count, meta_title = pdf_service.validate_and_inspect_pdf(data)
@@ -883,7 +883,7 @@ async def create_pdf_project(
 @router.get("/projects", response_model=list[PdfProjectSummaryOut])
 def list_pdf_projects(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> list[PdfProjectSummaryOut]:
     projects = (
         db.query(Project)
@@ -920,7 +920,7 @@ def list_pdf_projects(
 def get_pdf_project(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfProjectDetailOut:
     project = _get_user_pdf_project(db, current_user, project_id)
     pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
@@ -956,7 +956,7 @@ def get_pdf_project(
 def delete_pdf_project(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> dict[str, bool]:
     project = _get_user_pdf_project(db, current_user, project_id)
     _PROJECT_JOBS.pop(project.id, None)
@@ -972,7 +972,7 @@ async def generate_project_video(
     req: GenerateVideoRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfJobStatusOut:
     project = _get_user_pdf_project(db, current_user, project_id)
     pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
@@ -1065,7 +1065,7 @@ async def generate_project_video(
 def get_project_status(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfJobStatusOut:
     project = _get_user_pdf_project(db, current_user, project_id)
     pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
@@ -1078,7 +1078,7 @@ def stream_project_video(
     project_id: str,
     download: int = Query(default=0),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> FileResponse:
     project = _get_user_pdf_project(db, current_user, project_id)
     final_path = storage_service.get_final_video_path(current_user.id, project.id, must_exist=True)
@@ -1096,7 +1096,7 @@ def get_page_preview_image(
     project_id: str,
     page_number: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> Response:
     project = _get_user_pdf_project(db, current_user, project_id)
     cache_path = storage_service.get_page_preview_image_path(current_user.id, project.id, page_number)
@@ -1114,7 +1114,7 @@ async def regenerate_page_from_prompt(
     page_number: int,
     req: RegeneratePageRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfPageStatusOut:
     project = _get_user_pdf_project(db, current_user, project_id)
     integ = _get_user_integration(db, current_user)
@@ -1259,7 +1259,7 @@ def toggle_skip_page(
     page_number: int,
     req: ToggleSkipPageRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfPageStatusOut:
     project = _get_user_pdf_project(db, current_user, project_id)
     page, page_count = _get_or_extract_page(db, current_user.id, project.id, page_number, commit=False)
@@ -1320,7 +1320,7 @@ async def rebuild_project_video(
     project_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfJobStatusOut:
     project = _get_user_pdf_project(db, current_user, project_id)
     pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
@@ -1374,7 +1374,7 @@ async def rebuild_project_video(
 def stream_pdf_file(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> FileResponse:
     project = _get_user_pdf_project(db, current_user, project_id)
     pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
@@ -1390,7 +1390,7 @@ def get_pdf_page(
     project_id: str,
     page_number: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfPageOut:
     project = _get_user_pdf_project(db, current_user, project_id)
     page, page_count = _get_or_extract_page(db, current_user.id, project.id, page_number)
@@ -1404,7 +1404,7 @@ async def prepare_page_script(
     page_number: int,
     req: PrepareScriptRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfPageOut:
     project = _get_user_pdf_project(db, current_user, project_id)
     integ = _get_user_integration(db, current_user)
@@ -1465,7 +1465,7 @@ def update_page_script(
     page_number: int,
     req: UpdateScriptRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfPageOut:
     project = _get_user_pdf_project(db, current_user, project_id)
     page, page_count = _get_or_extract_page(db, current_user.id, project.id, page_number, commit=False)
@@ -1493,7 +1493,7 @@ async def narrate_pdf_page(
     page_number: int,
     req: NarratePageRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> PdfPageOut:
     project = _get_user_pdf_project(db, current_user, project_id)
     page, page_count = _get_or_extract_page(db, current_user.id, project.id, page_number, commit=False)
@@ -1600,7 +1600,7 @@ def stream_page_audio(
     project_id: str,
     page_number: int,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> FileResponse:
     project = _get_user_pdf_project(db, current_user, project_id)
     audio_path = storage_service.get_audio_path(current_user.id, project.id, page_number)

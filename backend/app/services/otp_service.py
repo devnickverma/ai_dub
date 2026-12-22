@@ -116,6 +116,17 @@ def request_email_otp(db: Session, user: User, email: Optional[str] = None) -> t
     return otp, delivery_mode, dev_otp
 
 
+def issue_otp_for_auth_flow(db: Session, user: User) -> tuple[str, Optional[str]]:
+    """Issue an OTP during register/login without failing on cooldown if one is already active."""
+    try:
+        _otp, delivery_mode, dev_otp = request_email_otp(db, user, user.email)
+        return delivery_mode, dev_otp
+    except HTTPException as exc:
+        if exc.status_code == 429:
+            return ("cooldown", None)
+        raise
+
+
 def verify_email_otp(db: Session, user: User, code: str) -> User:
     """Verify a 6-digit OTP code, enforcing expiry and max-attempt lockout."""
     clean_code = (code or "").strip()

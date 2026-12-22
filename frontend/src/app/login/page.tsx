@@ -28,9 +28,15 @@ export default function LoginPage() {
     }
     setSubmitting(true);
     try {
-      await api.login({ email: email.trim(), password });
+      const res = await api.login({ email: email.trim(), password });
       await refreshUser();
-      router.push("/dashboard");
+      if (res.requires_verification || !res.is_email_verified) {
+        const qs = new URLSearchParams({ email: res.email });
+        if (res.dev_otp) qs.set("dev_otp", res.dev_otp);
+        router.push(`/verify-otp?${qs.toString()}`);
+      } else {
+        router.push("/dashboard");
+      }
     } catch (err) {
       setError(err instanceof ApiError ? err.message : "Failed to sign in.");
     } finally {

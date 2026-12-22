@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 from app.core.config import BACKEND_ROOT
 from app.core.crypto import decrypt_secret, encrypt_secret, mask_encrypted
 from app.core.database import get_db
-from app.core.security import get_current_user
+from app.core.security import get_verified_user
 from app.core.ssrf import validate_worker_url
 from app.models.entities import User, UserIntegration
 from app.schemas.integrations import (
@@ -59,7 +59,7 @@ def _to_status_out(integ: UserIntegration) -> IntegrationStatusOut:
 @router.get("", response_model=IntegrationStatusOut)
 def get_integrations(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> IntegrationStatusOut:
     integ = _get_or_create_integration(db, current_user)
     return _to_status_out(integ)
@@ -69,7 +69,7 @@ def get_integrations(
 def update_integrations(
     req: IntegrationUpdateRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> IntegrationStatusOut:
     integ = _get_or_create_integration(db, current_user)
     fields = req.model_fields_set
@@ -104,7 +104,7 @@ def update_integrations(
 def delete_integration_key(
     key_name: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> IntegrationStatusOut:
     integ = _get_or_create_integration(db, current_user)
     key = key_name.strip().lower()
@@ -127,7 +127,7 @@ def delete_integration_key(
 async def test_indextts_worker(
     req: Optional[WorkerTestRequest] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> WorkerHealthOut:
     integ = _get_or_create_integration(db, current_user)
     raw_url = (req.indextts_url if req and req.indextts_url else integ.indextts_url) or ""
@@ -174,7 +174,7 @@ async def test_indextts_worker(
 @router.get("/worker", response_model=IntegrationStatusOut)
 def get_worker_integration(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> IntegrationStatusOut:
     return _to_status_out(_get_or_create_integration(db, current_user))
 
@@ -183,7 +183,7 @@ def get_worker_integration(
 def update_worker_integration(
     req: WorkerConfigRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> IntegrationStatusOut:
     integ = _get_or_create_integration(db, current_user)
     if req.worker_url is not None:
@@ -200,7 +200,7 @@ def update_worker_integration(
 @router.delete("/worker", response_model=IntegrationStatusOut)
 def delete_worker_integration(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> IntegrationStatusOut:
     return delete_integration_key("indextts", db=db, current_user=current_user)
 
@@ -209,7 +209,7 @@ def delete_worker_integration(
 async def test_worker_integration(
     req: Optional[WorkerTestRequest] = None,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> WorkerHealthOut:
     integ = _get_or_create_integration(db, current_user)
     raw_url = (

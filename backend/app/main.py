@@ -1,5 +1,6 @@
 """FastAPI application entrypoint for AI Audio & Video Dubbing Studio SaaS."""
 
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -12,7 +13,8 @@ from app.core.database import engine, ensure_schema_columns
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    ensure_schema_columns(engine)
+    if os.environ.get("SKIP_STARTUP_SCHEMA_SYNC") != "1":
+        ensure_schema_columns(engine)
     yield
 
 

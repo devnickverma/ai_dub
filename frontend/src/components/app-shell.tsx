@@ -32,10 +32,13 @@ export function AppShell({ children }: { children: React.ReactNode }) {
   const [healthOk, setHealthOk] = useState<boolean | null>(null);
 
   useEffect(() => {
-    if (!loading && !user) {
+    if (loading) return;
+    if (!user) {
       router.replace("/login");
+    } else if (!user.is_email_verified && pathname !== "/settings" && pathname !== "/verify-otp") {
+      router.replace("/verify-otp");
     }
-  }, [loading, user, router]);
+  }, [loading, user, pathname, router]);
 
   useEffect(() => {
     let active = true;
@@ -55,7 +58,7 @@ export function AppShell({ children }: { children: React.ReactNode }) {
     };
   }, []);
 
-  if (loading || !user) {
+  if (loading || !user || (!user.is_email_verified && pathname !== "/settings" && pathname !== "/verify-otp")) {
     return (
       <div className="min-h-screen bg-[#0b0f17] flex items-center justify-center text-sm font-mono text-slate-400">
         Verifying studio session...

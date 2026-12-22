@@ -1,4 +1,4 @@
-"""Tests for strict @gmail.com validation, 6-digit OTP verification, and share-gate enforcement."""
+"""Tests for strict @gmail.com validation, serialized OTP auth flow, schema sync, and share-gate enforcement."""
 
 import base64
 import os
@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
 BACKEND_ROOT = Path(__file__).resolve().parents[1]
@@ -17,8 +17,9 @@ if str(BACKEND_ROOT) not in sys.path:
 
 os.environ["MASTER_ENCRYPTION_KEY"] = base64.b64encode(os.urandom(32)).decode("ascii")
 os.environ["JWT_SECRET"] = "test-jwt-secret-gmail-otp"
+os.environ["SKIP_STARTUP_SCHEMA_SYNC"] = "1"
 
-from app.core.database import get_db  # noqa: E402
+from app.core.database import ensure_schema_columns, get_db  # noqa: E402
 from app.core.security import is_verified_gmail  # noqa: E402
 from app.main import app  # noqa: E402
 from app.models import Base, EmailOtp, Project, User  # noqa: E402
@@ -57,6 +58,24 @@ def test_is_verified_gmail_helper():
     assert is_verified_gmail("") is False
 
 
+def test_ensure_schema_columns_adds_missing_columns(tmp_path: Path):
+    db_file = tmp_path / "legacy_schema.db"
+    eng = create_engine(f"sqlite:///{db_file}", connect_args={"check_same_thread": False})
+    with eng.begin() as conn:
+        conn.execute(
+            text(
+                "CREATE TABLE users (id TEXT PRIMARY KEY, username TEXT NOT NULL, email TEXT NOT NULL, "
+                "password_hash TEXT NOT NULL, role TEXT NOT NULL, created_at DATETIME NOT NULL)"
+            )
+        )
+    added_1 = ensure_schema_columns(eng)
+    assert "users.is_email_verified" in added_1
+    assert "users.email_verified_at" in added_1
+    added_2 = ensure_schema_columns(eng)
+    assert added_2 == []
+    eng.dispose()
+
+
 def test_non_gmail_rejected_on_register_and_login(test_ctx):
     client, _ = test_ctx
 
@@ -75,10 +94,62 @@ def test_non_gmail_rejected_on_register_and_login(test_ctx):
     assert "@gmail.com" in r_login.json()["detail"]
 
 
+def test_serialized_otp_gate_register_login_and_protected_routes(test_ctx, monkeypatch):
+    client, _ = test_ctx
+    sent_codes: list[tuple[str, str]] = []
+    monkeypatch.setattr(otp_service, "deliver_otp_email", lambda email, code: (sent_codes.append((email, code)), "dev_console")[1])
+
+    # 1. Register issues OTP automatically and restricts session to otp_pending
+    r_reg = client.post(
+        "/api/auth/register",
+        json={"username": "serial_user", "email": "SerialUser@Gmail.com", "password": "password123"},
+    )
+    assert r_reg.status_code == 200
+    body = r_reg.json()
+    assert body["is_email_verified"] is False
+    assert body["requires_verification"] is True
+    assert len(sent_codes) == 1
+    first_code = sent_codes[0][1]
+
+    # /api/auth/me shows unverified pending state
+    r_me = client.get("/api/auth/me")
+    assert r_me.status_code == 200
+    assert r_me.json()["is_email_verified"] is False
+    assert r_me.json()["requires_verification"] is True
+
+    # Protected routes reject unverified session with 403 EMAIL_OTP_REQUIRED
+    for path in ["/api/integrations", "/api/pdf/projects", "/api/video/projects", "/api/usage"]:
+        r_prot = client.get(path)
+        assert r_prot.status_code == 403, f"{path} returned {r_prot.status_code}"
+        assert r_prot.json()["detail"] == "EMAIL_OTP_REQUIRED"
+
+    # Non-Gmail rejected on request-otp too
+    r_bad_otp = client.post("/api/auth/request-otp", json={"email": "other@yahoo.com"})
+    assert r_bad_otp.status_code == 400
+
+    # 2. Logout and login while still unverified -> blocked from full access, routed to OTP
+    client.post("/api/auth/logout")
+    r_login = client.post("/api/auth/login", json={"email": "serialuser@gmail.com", "password": "password123"})
+    assert r_login.status_code == 200
+    assert r_login.json()["is_email_verified"] is False
+    assert r_login.json()["requires_verification"] is True
+    assert client.get("/api/integrations").status_code == 403
+
+    # 3. Verify OTP -> upgrades cookie to full session and unlocks all protected routes
+    r_ver = client.post("/api/auth/verify-otp", json={"code": first_code})
+    assert r_ver.status_code == 200
+    assert r_ver.json()["is_email_verified"] is True
+    assert r_ver.json()["requires_verification"] is False
+
+    for path in ["/api/integrations", "/api/pdf/projects", "/api/video/projects", "/api/usage"]:
+        r_ok = client.get(path)
+        assert r_ok.status_code == 200, f"{path} returned {r_ok.status_code}"
+
+
 def test_otp_lifecycle_cooldown_expiry_lockout_and_verify(test_ctx, monkeypatch):
     client, SessionMaker = test_ctx
     sent_codes: list[tuple[str, str]] = []
-    monkeypatch.setattr(otp_service, "deliver_otp_email", lambda email, code: sent_codes.append((email, code)))
+    monkeypatch.setattr(otp_service, "deliver_otp_email", lambda email, code: (sent_codes.append((email, code)), "dev_console")[1])
 
     r_reg = client.post(
         "/api/auth/register",
@@ -87,11 +158,6 @@ def test_otp_lifecycle_cooldown_expiry_lockout_and_verify(test_ctx, monkeypatch)
     assert r_reg.status_code == 200
     assert r_reg.json()["email"] == "otpuser@gmail.com"
     assert r_reg.json()["is_email_verified"] is False
-
-    # Request OTP -> stored hashed, never plaintext
-    r_req = client.post("/api/auth/request-otp", json={})
-    assert r_req.status_code == 200
-    assert r_req.json()["sent"] is True
     assert len(sent_codes) == 1
     captured_code = sent_codes[0][1]
     assert captured_code.isdigit() and len(captured_code) == 6
@@ -152,7 +218,7 @@ def test_otp_lifecycle_cooldown_expiry_lockout_and_verify(test_ctx, monkeypatch)
 def test_share_gate_requires_verified_actor_and_gmail_recipient(test_ctx, monkeypatch):
     client, SessionMaker = test_ctx
     sent_codes: list[tuple[str, str]] = []
-    monkeypatch.setattr(otp_service, "deliver_otp_email", lambda email, code: sent_codes.append((email, code)))
+    monkeypatch.setattr(otp_service, "deliver_otp_email", lambda email, code: (sent_codes.append((email, code)), "dev_console")[1])
 
     r_reg = client.post(
         "/api/auth/register",
@@ -174,10 +240,8 @@ def test_share_gate_requires_verified_actor_and_gmail_recipient(test_ctx, monkey
         json={"recipient_email": "friend@gmail.com", "permission": "viewer"},
     )
     assert r_unverified.status_code == 403
-    assert "OTP" in r_unverified.json()["detail"]
 
-    # Verify actor via OTP
-    assert client.post("/api/auth/request-otp", json={}).status_code == 200
+    # Verify actor via OTP issued on registration
     assert client.post("/api/auth/verify-otp", json={"code": sent_codes[-1][1]}).status_code == 200
 
     # Non-Gmail recipient rejected -> 400

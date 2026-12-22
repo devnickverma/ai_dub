@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app.core.crypto import decrypt_secret
 from app.core.database import SessionLocal, get_db
-from app.core.security import get_current_user
+from app.core.security import get_verified_user
 from app.models.entities import Project, ScriptSegment, UsageLog, User, UserIntegration
 from app.schemas.video import (
     GenerateDubRequest,
@@ -537,7 +537,7 @@ async def _run_rebuild_dub_job(
 @router.get("/projects", response_model=list[VideoProjectSummaryOut])
 def list_video_projects(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> list[VideoProjectSummaryOut]:
     projects = (
         db.query(Project)
@@ -573,7 +573,7 @@ async def upload_video_project(
     file: UploadFile = File(...),
     title: Optional[str] = Form(default=None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> VideoProjectSummaryOut:
     filename = file.filename or "video.mp4"
     ext = Path(filename).suffix.lower()
@@ -620,7 +620,7 @@ async def upload_video_project(
 def get_video_project(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> VideoJobStatusOut:
     project = _get_user_video_project(db, current_user, project_id)
     return _build_status_out(db, current_user, project)
@@ -630,7 +630,7 @@ def get_video_project(
 def get_video_poster(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> FileResponse:
     project = _get_user_video_project(db, current_user, project_id)
     poster_path = storage_service.get_video_poster_path(current_user.id, project.id)
@@ -643,7 +643,7 @@ def get_video_poster(
 def delete_video_project(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> dict[str, bool]:
     project = _get_user_video_project(db, current_user, project_id)
     _VIDEO_JOBS.pop(project.id, None)
@@ -659,7 +659,7 @@ async def generate_dubbed_video(
     req: GenerateDubRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> VideoJobStatusOut:
     project = _get_user_video_project(db, current_user, project_id)
     state = _get_job_state(project.id, current_user.id)
@@ -730,7 +730,7 @@ async def generate_dubbed_video(
 def get_dub_status(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> VideoJobStatusOut:
     project = _get_user_video_project(db, current_user, project_id)
     return _build_status_out(db, current_user, project)
@@ -769,7 +769,7 @@ def stream_dubbed_video(
     request: Request,
     download: int = Query(default=0),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> Response:
     project = _get_user_video_project(db, current_user, project_id)
     final_path = storage_service.get_final_dubbed_video_path(current_user.id, project.id, must_exist=True)
@@ -782,7 +782,7 @@ def stream_source_video(
     project_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> Response:
     project = _get_user_video_project(db, current_user, project_id)
     src_path = storage_service.get_source_video_path(current_user.id, project.id)
@@ -795,7 +795,7 @@ async def regenerate_dub_segment(
     seg_id: str,
     req: RegenerateSegmentRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> VideoSegmentOut:
     project = _get_user_video_project(db, current_user, project_id)
     seg = (
@@ -891,7 +891,7 @@ async def rebuild_dubbed_video(
     project_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_current_user),
+    current_user: User = Depends(get_verified_user),
 ) -> VideoJobStatusOut:
     project = _get_user_video_project(db, current_user, project_id)
     state = _get_job_state(project.id, current_user.id)
