@@ -100,8 +100,14 @@ def request_otp(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> OtpRequestOut:
-    otp = request_email_otp(db, current_user, req.email)
-    return OtpRequestOut(sent=True, email=otp.email, expires_in_seconds=OTP_TTL_SECONDS)
+    otp, delivery_mode, dev_otp = request_email_otp(db, current_user, req.email)
+    return OtpRequestOut(
+        sent=True,
+        email=otp.email,
+        expires_in_seconds=OTP_TTL_SECONDS,
+        delivery_mode=delivery_mode,
+        dev_otp=dev_otp,
+    )
 
 
 @router.post("/verify-otp", response_model=UserOut)

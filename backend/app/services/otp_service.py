@@ -14,6 +14,7 @@ from typing import Optional
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
+from app.core.config import settings
 from app.core.security import _jwt_secret, is_verified_gmail, normalize_gmail
 from app.models.entities import EmailOtp, User
 
@@ -46,12 +47,15 @@ def hash_otp(email: str, code: str) -> str:
     return hmac.new(key, msg, hashlib.sha256).hexdigest()
 
 
-def deliver_otp_email(email: str, code: str) -> None:
-    """Send OTP via SMTP if configured; never log plaintext OTP codes."""
+def deliver_otp_email(email: str, code: str) -> str:
+    """Send OTP via SMTP if configured; in local dev without SMTP, print dev OTP and return delivery mode."""
     smtp_host = os.environ.get("SMTP_HOST", "").strip()
     if not smtp_host:
-        logger.info("OTP generated for %s (SMTP_HOST not configured; skipping email dispatch)", email)
-        return
+        if not settings.COOKIE_SECURE:
+            print(f"[DEV OTP] {email} -> {code} (valid {OTP_TTL_SECONDS // 60}m)", flush=True)
+            return "dev_console"
+        logger.info("OTP generated for %s (SMTP_HOST not configured)", email)
+        return "disabled"
 
     smtp_port = int(os.environ.get("SMTP_PORT", "587"))
     smtp_user = os.environ.get("SMTP_USER", "").strip()
@@ -70,9 +74,10 @@ def deliver_otp_email(email: str, code: str) -> None:
         if smtp_user and smtp_pass:
             server.login(smtp_user, smtp_pass)
         server.send_message(msg)
+    return "smtp"
 
 
-def request_email_otp(db: Session, user: User, email: Optional[str] = None) -> EmailOtp:
+def request_email_otp(db: Session, user: User, email: Optional[str] = None) -> tuple[EmailOtp, str, Optional[str]]:
     """Issue a new 6-digit OTP for a verified @gmail.com account with cooldown rate limiting."""
     target_email = normalize_gmail(email or user.email)
     if not is_verified_gmail(target_email):
@@ -106,8 +111,9 @@ def request_email_otp(db: Session, user: User, email: Optional[str] = None) -> E
     db.commit()
     db.refresh(otp)
 
-    deliver_otp_email(target_email, code)
-    return otp
+    delivery_mode = deliver_otp_email(target_email, code) or "dev_console"
+    dev_otp = code if (delivery_mode == "dev_console" and not settings.COOKIE_SECURE) else None
+    return otp, delivery_mode, dev_otp
 
 
 def verify_email_otp(db: Session, user: User, code: str) -> User:

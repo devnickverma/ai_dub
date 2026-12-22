@@ -37,6 +37,8 @@ class OtpRequestOut(BaseModel):
     sent: bool
     email: str
     expires_in_seconds: int
+    delivery_mode: str = "smtp"
+    dev_otp: Optional[str] = None
 
 
 class OtpVerifyIn(BaseModel):

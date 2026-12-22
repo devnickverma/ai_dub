@@ -147,8 +147,13 @@ export default function SettingsPage() {
     setBusy("otp-req");
     try {
       const res = await api.requestOtp();
-      setOtpSentHint(`6-digit OTP sent to ${res.email} (expires in ${Math.round(res.expires_in_seconds / 60)} min).`);
-      setBanner({ type: "ok", msg: `Verification code sent to ${res.email}.` });
+      setOtpSentHint(
+        res.dev_otp
+          ? `Dev mode OTP (SMTP not configured): ${res.dev_otp}`
+          : `6-digit OTP sent to ${res.email} (expires in ${Math.round(res.expires_in_seconds / 60)} min).`
+      );
+      if (res.dev_otp) setOtpCode(res.dev_otp);
+      setBanner({ type: "ok", msg: `Verification code ready for ${res.email}.` });
     } catch (e) {
       setBanner({ type: "err", msg: e instanceof ApiError ? e.message : "Failed to send OTP." });
     } finally {

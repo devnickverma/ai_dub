@@ -21,6 +21,8 @@ export interface OtpRequestOut {
   sent: boolean;
   email: string;
   expires_in_seconds: number;
+  delivery_mode?: string;
+  dev_otp?: string | null;
 }
 
 export interface ProjectShareOut {

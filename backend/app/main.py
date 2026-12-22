@@ -1,14 +1,25 @@
 """FastAPI application entrypoint for AI Audio & Video Dubbing Studio SaaS."""
 
+from contextlib import asynccontextmanager
+
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
 from app.api import auth, health, integrations, pdf, projects, usage, video
 from app.core.config import settings
+from app.core.database import engine, ensure_schema_columns
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    ensure_schema_columns(engine)
+    yield
+
 
 app = FastAPI(
     title="AI Audio & Video Dubbing Studio API",
     version="0.2.0",
+    lifespan=lifespan,
 )
 
 app.add_middleware(
