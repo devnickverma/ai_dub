@@ -10,9 +10,33 @@ export interface UserOut {
   username: string;
   email: string;
   role: string;
+  is_email_verified: boolean;
+  email_verified_at?: string | null;
   created_at: string;
   cloud_ai_ready: boolean;
   voice_cloning_ready: boolean;
+}
+
+export interface OtpRequestOut {
+  sent: boolean;
+  email: string;
+  expires_in_seconds: number;
+}
+
+export interface ProjectShareOut {
+  id: string;
+  project_id: string;
+  recipient_email: string;
+  permission: "viewer" | "editor";
+  created_at: string;
+}
+
+export function isVerifiedGmail(email: string): boolean {
+  const norm = (email || "").trim().toLowerCase();
+  if (!norm || !norm.includes("@")) return false;
+  const [local, domain] = norm.split("@");
+  if (!local || domain !== "gmail.com" || local.includes("..")) return false;
+  return /^[a-z0-9](?:[a-z0-9.+_-]{0,62}[a-z0-9])?@gmail\.com$/.test(norm);
 }
 
 export interface IntegrationStatusOut {
@@ -250,6 +274,27 @@ export const api = {
 
   getMe: () => request<UserOut>("/api/auth/me", { cache: "no-store" }),
 
+  requestOtp: (email?: string) =>
+    request<OtpRequestOut>("/api/auth/request-otp", {
+      method: "POST",
+      body: JSON.stringify(email ? { email } : {}),
+    }),
+
+  verifyOtp: (code: string) =>
+    request<UserOut>("/api/auth/verify-otp", {
+      method: "POST",
+      body: JSON.stringify({ code: code.trim() }),
+    }),
+
+  shareProject: (projectId: string, payload: { recipient_email: string; permission: "viewer" | "editor" }) =>
+    request<ProjectShareOut>(`/api/projects/${projectId}/share`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  listProjectShares: (projectId: string) =>
+    request<ProjectShareOut[]>(`/api/projects/${projectId}/shares`, { cache: "no-store" }),
+
   getIntegrations: () => request<IntegrationStatusOut>("/api/integrations", { cache: "no-store" }),
 
   updateIntegrations: (payload: IntegrationUpdateRequest) =>
@@ -418,4 +463,125 @@ export const api = {
     request<PdfJobStatusOut>(`/api/pdf/projects/${projectId}/video/rebuild`, {
       method: "POST",
     }),
+
+  // Phase 5: Video Dubbing + Colab Worker
+  listVideoProjects: () => request<VideoProjectSummaryOut[]>("/api/video/projects", { cache: "no-store" }),
+
+  uploadVideoProject: async (file: File, title?: string): Promise<VideoProjectSummaryOut> => {
+    const form = new FormData();
+    form.append("file", file);
+    if (title?.trim()) form.append("title", title.trim());
+    const res = await fetch("/api/video/projects", {
+      method: "POST",
+      credentials: "include",
+      body: form,
+    });
+    if (!res.ok) {
+      let detail = `Upload failed (${res.status})`;
+      try {
+        const j = await res.json();
+        if (j?.detail) detail = j.detail;
+      } catch {}
+      throw new ApiError(res.status, detail);
+    }
+    return res.json();
+  },
+
+  getVideoProject: (projectId: string) =>
+    request<VideoJobStatusOut>(`/api/video/projects/${projectId}`, { cache: "no-store" }),
+
+  deleteVideoProject: (projectId: string) =>
+    request<{ deleted: boolean }>(`/api/video/projects/${projectId}`, { method: "DELETE" }),
+
+  generateDubbedVideo: (
+    projectId: string,
+    payload: {
+      target_language: TargetLanguageOption;
+      tts_engine: DubTtsEngineOption;
+      bg_volume: number;
+      tone_brief?: string;
+      force_regenerate?: boolean;
+    }
+  ) =>
+    request<VideoJobStatusOut>(`/api/video/projects/${projectId}/generate`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  getVideoStatus: (projectId: string) =>
+    request<VideoJobStatusOut>(`/api/video/projects/${projectId}/status`, { cache: "no-store" }),
+
+  regenerateVideoSegment: (
+    projectId: string,
+    segId: string,
+    payload: { instruction: string; voice_id?: string; tts_engine?: DubTtsEngineOption }
+  ) =>
+    request<VideoSegmentOut>(`/api/video/projects/${projectId}/segments/${segId}/regenerate`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+
+  rebuildDubbedVideo: (projectId: string) =>
+    request<VideoJobStatusOut>(`/api/video/projects/${projectId}/video/rebuild`, { method: "POST" }),
+
+  getDubbedVideoUrl: (projectId: string, version?: number, download?: boolean) => {
+    const qs = new URLSearchParams();
+    if (version !== undefined) qs.set("v", String(version));
+    if (download) qs.set("download", "1");
+    const q = qs.toString();
+    return `/api/video/projects/${projectId}/video${q ? `?${q}` : ""}`;
+  },
+
+  getSourceVideoUrl: (projectId: string) => `/api/video/projects/${projectId}/source`,
+
+  getVideoPosterUrl: (projectId: string) => `/api/video/projects/${projectId}/poster`,
 };
+
+export type TargetLanguageOption = "EN" | "ZH" | "JA" | "ES" | "AR";
+export type DubTtsEngineOption = "cloud_deepgram" | "colab_indextts";
+
+export interface VideoProjectSummaryOut {
+  id: string;
+  title: string;
+  status: string;
+  duration_sec?: number | null;
+  width?: number | null;
+  height?: number | null;
+  fps?: number | null;
+  has_audio: boolean;
+  video_ready: boolean;
+  segment_count: number;
+  created_at: string;
+}
+
+export interface VideoSegmentOut {
+  id: string;
+  index: number;
+  speaker_label: string;
+  voice_id?: string | null;
+  start_sec: number;
+  end_sec: number;
+  source_text: string;
+  adapted_text: string;
+  detected_language?: string | null;
+  has_audio: boolean;
+}
+
+export interface VideoJobStatusOut {
+  project_id: string;
+  state: "idle" | "running" | "completed" | "failed";
+  stage: string;
+  percent: number;
+  current_step: number;
+  total_steps: number;
+  target_language: TargetLanguageOption;
+  tts_engine: DubTtsEngineOption;
+  bg_volume: number;
+  video_ready: boolean;
+  video_stale: boolean;
+  video_duration_sec?: number | null;
+  speaker_map: Record<string, string>;
+  warning?: string | null;
+  error?: string | null;
+  segments: VideoSegmentOut[];
+}

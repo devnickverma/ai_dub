@@ -37,6 +37,7 @@ backend/storage/
 .env
 .env.*
 .env.local
+.ai_dub_jwt_secret
 backend/.env
 frontend/.env.local
 !.env.example

@@ -3,7 +3,7 @@
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import auth, health, integrations, pdf, usage
+from app.api import auth, health, integrations, pdf, projects, usage, video
 from app.core.config import settings
 
 app = FastAPI(
@@ -22,5 +22,8 @@ app.add_middleware(
 app.include_router(health.router)
 app.include_router(auth.router)
 app.include_router(integrations.router)
+app.include_router(integrations.worker_router)
 app.include_router(pdf.router)
+app.include_router(projects.router)
+app.include_router(video.router)
 app.include_router(usage.router)

@@ -84,7 +84,7 @@ def test_pdf_lifecycle_caching_and_isolation(pdf_ctx, monkeypatch):
     # Register user A
     r_reg = client.post(
         "/api/auth/register",
-        json={"username": "reader_a", "email": "reader_a@example.com", "password": "password123"},
+        json={"username": "reader_a", "email": "reader_a@gmail.com", "password": "password123"},
     )
     assert r_reg.status_code == 200
 
@@ -227,13 +227,13 @@ def test_pdf_lifecycle_caching_and_isolation(pdf_ctx, monkeypatch):
     client.post("/api/auth/logout")
     client.post(
         "/api/auth/register",
-        json={"username": "reader_b", "email": "reader_b@example.com", "password": "password123"},
+        json={"username": "reader_b", "email": "reader_b@gmail.com", "password": "password123"},
     )
     r_iso = client.get(f"/api/pdf/projects/{project_id}")
     assert r_iso.status_code == 404
 
     # 9. Log back in as user A & delete project -> removes DB + files
-    client.post("/api/auth/login", json={"email": "reader_a@example.com", "password": "password123"})
+    client.post("/api/auth/login", json={"email": "reader_a@gmail.com", "password": "password123"})
     r_del = client.delete(f"/api/pdf/projects/{project_id}")
     assert r_del.status_code == 200
     assert r_del.json()["deleted"] is True
@@ -245,7 +245,7 @@ def test_narration_modes_image_detection_and_wav_repair(pdf_ctx, monkeypatch):
     client, _, _ = pdf_ctx
     client.post(
         "/api/auth/register",
-        json={"username": "modes_user", "email": "modes@example.com", "password": "password123"},
+        json={"username": "modes_user", "email": "modes@gmail.com", "password": "password123"},
     )
     client.put("/api/integrations", json={"gemini_api_key": "AIzaFakeKey1234", "deepgram_api_key": "dg_fake_1234"})
 
@@ -353,7 +353,7 @@ def test_fallback_chain_cooldown_auth_and_jpeg_compression(pdf_ctx, monkeypatch,
 
     client.post(
         "/api/auth/register",
-        json={"username": "fb_user", "email": "fb@example.com", "password": "password123"},
+        json={"username": "fb_user", "email": "fb@gmail.com", "password": "password123"},
     )
     client.put("/api/integrations", json={"gemini_api_key": "AIzaFallbackKey1234", "deepgram_api_key": "dg_fake_1234"})
 
@@ -442,7 +442,7 @@ def test_timeout_logging_deepgram_chunking_and_video_pipeline(pdf_ctx, monkeypat
 
     client.post(
         "/api/auth/register",
-        json={"username": "vid_user", "email": "vid@example.com", "password": "password123"},
+        json={"username": "vid_user", "email": "vid@gmail.com", "password": "password123"},
     )
     client.put("/api/integrations", json={"gemini_api_key": "AIzaVidKey1234", "deepgram_api_key": "dg_vid_1234"})
 
@@ -602,7 +602,7 @@ def test_three_stage_parallel_order_partial_failure_and_sdk_config(pdf_ctx, monk
     gemini_service.clear_model_cooldowns()
     client.post(
         "/api/auth/register",
-        json={"username": "stage_user", "email": "stage@example.com", "password": "password123"},
+        json={"username": "stage_user", "email": "stage@gmail.com", "password": "password123"},
     )
     client.put("/api/integrations", json={"gemini_api_key": "AIzaStageKey1234", "deepgram_api_key": "dg_stage_1234"})
 
@@ -757,7 +757,7 @@ def test_deepgram_pause_validator_and_true_skip_concat(pdf_ctx, monkeypatch):
     gemini_service.clear_model_cooldowns()
     client.post(
         "/api/auth/register",
-        json={"username": "skip_user", "email": "skip@example.com", "password": "password123"},
+        json={"username": "skip_user", "email": "skip@gmail.com", "password": "password123"},
     )
     client.put("/api/integrations", json={"gemini_api_key": "AIzaSkipKey1234", "deepgram_api_key": "dg_skip_1234"})
 
@@ -900,7 +900,7 @@ def test_stage0_doc_profiler_universal_prompts_and_guards(pdf_ctx, monkeypatch):
     gemini_service.clear_model_cooldowns()
     r_reg = client.post(
         "/api/auth/register",
-        json={"username": "prof_user", "email": "prof@example.com", "password": "password123"},
+        json={"username": "prof_user", "email": "prof@gmail.com", "password": "password123"},
     )
     uid = r_reg.json()["id"]
     client.put("/api/integrations", json={"gemini_api_key": "AIzaProfKey1234", "deepgram_api_key": "dg_prof_1234"})

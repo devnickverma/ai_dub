@@ -165,20 +165,20 @@ def _classify_genai_error(exc: Exception) -> tuple[str, float]:
     msg = repr(exc).lower()
     status_code = getattr(exc, "status_code", None) or getattr(exc, "code", None)
 
-    if status_code in (401, 403) or any(
-        tok in msg for tok in ("401", "403", "api_key_invalid", "invalid api key", "permission_denied", "permission denied")
-    ):
-        return "auth", 0.0
-
     is_daily = any(tok in msg for tok in ("per day", "daily", "rpd", "requests_per_day"))
-    if status_code == 429 or "429" in msg or "resource_exhausted" in msg or "quota" in msg:
+    if status_code == 429 or re.search(r"\b429\b", msg) or "resource_exhausted" in msg or "quota" in msg:
         return "recoverable", 600.0 if is_daily else 60.0
 
     if status_code in (404, 503, 504) or any(
         tok in msg
-        for tok in ("503", "504", "404", "unavailable", "overloaded", "timeout", "timed out", "not_found", "unsupported")
+        for tok in ("503", "504", "404", "unavailable", "overloaded", "timeout", "timed out", "not_found", "unsupported", "deadline_exceeded")
     ):
         return "recoverable", 30.0
+
+    if status_code in (401, 403) or re.search(r"\b(401|403)\b", msg) or any(
+        tok in msg for tok in ("api_key_invalid", "invalid api key", "permission_denied", "permission denied")
+    ):
+        return "auth", 0.0
 
     if isinstance(exc, (TimeoutError, asyncio.TimeoutError)):
         return "recoverable", 30.0

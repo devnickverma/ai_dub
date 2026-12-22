@@ -22,6 +22,22 @@ class UserOut(BaseModel):
     username: str
     email: str
     role: str
+    is_email_verified: bool = False
+    email_verified_at: Optional[datetime] = None
     created_at: datetime
     cloud_ai_ready: bool = False
     voice_cloning_ready: bool = False
+
+
+class OtpRequestIn(BaseModel):
+    email: Optional[EmailStr] = None
+
+
+class OtpRequestOut(BaseModel):
+    sent: bool
+    email: str
+    expires_in_seconds: int
+
+
+class OtpVerifyIn(BaseModel):
+    code: str = Field(..., min_length=6, max_length=6)

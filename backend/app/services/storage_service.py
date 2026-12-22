@@ -161,3 +161,107 @@ def delete_project_files(user_id: str, project_id: str) -> None:
     proj_dir = _safe_join(root, "users", uid, "projects", pid)
     if proj_dir.exists():
         shutil.rmtree(proj_dir, ignore_errors=True)
+
+
+# ── Phase 5: Video Dubbing Storage Helpers ──
+
+def save_source_video(user_id: str, project_id: str, ext: str, data: bytes) -> str:
+    """Persist uploaded source video under user/project directory and return relative storage key."""
+    clean_ext = ext.lstrip(".").lower()
+    if clean_ext not in ("mp4", "mov", "mkv", "webm"):
+        raise HTTPException(status_code=400, detail="Unsupported video extension.")
+    proj_dir = _project_dir(user_id, project_id)
+    dest = _safe_join(proj_dir, f"source.{clean_ext}")
+    dest.write_bytes(data)
+    root = _storage_root()
+    return dest.relative_to(root).as_posix()
+
+
+def get_source_video_path(user_id: str, project_id: str) -> Path:
+    """Locate uploaded source video (source.mp4/.mov/.mkv/.webm)."""
+    uid = _validate_uuid(user_id, "user")
+    pid = _validate_uuid(project_id, "project")
+    root = _storage_root()
+    proj_dir = _safe_join(root, "users", uid, "projects", pid)
+    for ext in ("mp4", "mov", "mkv", "webm"):
+        cand = _safe_join(proj_dir, f"source.{ext}")
+        if cand.is_file():
+            return cand
+    raise HTTPException(status_code=404, detail="Source video not found in storage.")
+
+
+def get_video_poster_path(user_id: str, project_id: str) -> Path:
+    proj_dir = _project_dir(user_id, project_id)
+    return _safe_join(proj_dir, "poster.jpg")
+
+
+def get_source_audio_path(user_id: str, project_id: str) -> Path:
+    proj_dir = _project_dir(user_id, project_id)
+    return _safe_join(proj_dir, "source_audio.wav")
+
+
+def get_stt_audio_path(user_id: str, project_id: str) -> Path:
+    proj_dir = _project_dir(user_id, project_id)
+    return _safe_join(proj_dir, "stt_audio.wav")
+
+
+def get_stems_dir(user_id: str, project_id: str) -> Path:
+    proj_dir = _project_dir(user_id, project_id)
+    stems = _safe_join(proj_dir, "stems")
+    stems.mkdir(parents=True, exist_ok=True)
+    return stems
+
+
+def get_source_44k_path(user_id: str, project_id: str) -> Path:
+    return _safe_join(get_stems_dir(user_id, project_id), "source_44k.wav")
+
+
+def get_vocals_stem_path(user_id: str, project_id: str) -> Path:
+    return _safe_join(get_stems_dir(user_id, project_id), "vocals.wav")
+
+
+def get_no_vocals_stem_path(user_id: str, project_id: str) -> Path:
+    return _safe_join(get_stems_dir(user_id, project_id), "no_vocals.wav")
+
+
+def get_speaker_ref_path(user_id: str, project_id: str, speaker_idx: int) -> Path:
+    proj_dir = _project_dir(user_id, project_id)
+    spk_dir = _safe_join(proj_dir, "speakers")
+    spk_dir.mkdir(parents=True, exist_ok=True)
+    return _safe_join(spk_dir, f"speaker_{speaker_idx}.wav")
+
+
+def get_dub_segment_audio_path(user_id: str, project_id: str, seg_idx: int) -> Path:
+    proj_dir = _project_dir(user_id, project_id)
+    seg_dir = _safe_join(proj_dir, "segments")
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    return _safe_join(seg_dir, f"seg_{seg_idx:04d}.wav")
+
+
+def get_final_dubbed_video_path(user_id: str, project_id: str, must_exist: bool = False) -> Path:
+    proj_dir = _project_dir(user_id, project_id)
+    path = _safe_join(proj_dir, "final_dubbed.mp4")
+    if must_exist and not path.is_file():
+        raise HTTPException(status_code=404, detail="Dubbed video has not been generated yet.")
+    return path
+
+
+def save_video_meta(user_id: str, project_id: str, meta: dict[str, Any]) -> Path:
+    proj_dir = _project_dir(user_id, project_id)
+    path = _safe_join(proj_dir, "video_meta.json")
+    path.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    return path
+
+
+def load_video_meta(user_id: str, project_id: str) -> Optional[dict[str, Any]]:
+    uid = _validate_uuid(user_id, "user")
+    pid = _validate_uuid(project_id, "project")
+    root = _storage_root()
+    path = _safe_join(root, "users", uid, "projects", pid, "video_meta.json")
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except Exception:
+        return None

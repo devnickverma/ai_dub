@@ -32,7 +32,7 @@ from app.schemas.pdf import (
     UpdateScriptRequest,
     VoiceOptionOut,
 )
-from app.services import deepgram_service, gemini_service, pdf_service, storage_service, video_service
+from app.services import colab_worker_service, deepgram_service, gemini_service, pdf_service, storage_service, video_service
 
 router = APIRouter(prefix="/api/pdf", tags=["pdf"])
 
@@ -423,6 +423,9 @@ async def _run_generate_video_job(
     force_regenerate: bool,
     gemini_key: str,
     deepgram_key: str,
+    tts_engine: str = "cloud_deepgram",
+    worker_url: Optional[str] = None,
+    worker_token: Optional[str] = None,
 ) -> None:
     db, gen = _open_bg_session(app_overrides)
     state = _PROJECT_JOBS[project_id]
@@ -615,11 +618,11 @@ async def _run_generate_video_job(
             )
             db.commit()
 
-        # ── STAGE 2: ALL Audio Narrations Together (Parallel, Semaphore=3) ──
+        # ── STAGE 2: ALL Audio Narrations Together (Parallel, Semaphore=3 for cloud / 1 for GPU) ──
         stage2_done = 0
         state["stage"] = f"Stage 2/3 — Generating all voices (0/{total} done)"
         state["percent"] = 38
-        sem_stage2 = asyncio.Semaphore(3)
+        sem_stage2 = asyncio.Semaphore(1 if tts_engine == "colab_indextts" else 3)
 
         async def _stage2_one(pno: int) -> None:
             nonlocal stage2_done
@@ -647,14 +650,23 @@ async def _run_generate_video_job(
                 return
 
             async with sem_stage2:
-                wav_bytes, dur_sec, dg_meta = await deepgram_service.synthesize_deepgram_flux_detailed(
-                    api_key=deepgram_key,
-                    script=script,
-                    voice_id=voice_id,
-                    speed=speed,
-                    expressivity=expressivity,
-                    page_number=pno,
-                )
+                if tts_engine == "colab_indextts":
+                    wav_bytes, dur_sec = await colab_worker_service.synthesize_indextts(
+                        worker_url=worker_url or "",
+                        worker_token=worker_token or "",
+                        text=script,
+                        lang="EN",
+                    )
+                    dg_meta = {"dg-breaks-applied": "0"}
+                else:
+                    wav_bytes, dur_sec, dg_meta = await deepgram_service.synthesize_deepgram_flux_detailed(
+                        api_key=deepgram_key,
+                        script=script,
+                        voice_id=voice_id,
+                        speed=speed,
+                        expressivity=expressivity,
+                        page_number=pno,
+                    )
                 storage_key = storage_service.save_page_audio(user_id, project_id, pno, wav_bytes)
                 ctx["audio_key"] = storage_key
                 ctx["duration_sec"] = dur_sec
@@ -678,7 +690,14 @@ async def _run_generate_video_job(
                 pg.audio_url = ctx["audio_key"]
                 pg.duration_sec = ctx["duration_sec"]
                 pg.status = "audio_ready"
-                _add_usage_log(db, user_id, "deepgram", "pdf_narrate_deepgram_flux", len(ctx["script"]), "success")
+                _add_usage_log(
+                    db,
+                    user_id,
+                    "indextts" if tts_engine == "colab_indextts" else "deepgram",
+                    "pdf_narrate_indextts" if tts_engine == "colab_indextts" else "pdf_narrate_deepgram_flux",
+                    len(ctx["script"]),
+                    "success",
+                )
                 _upsert_page_meta_segment(
                     db,
                     project_id,
@@ -971,6 +990,16 @@ async def generate_project_video(
     if not gemini_key or not deepgram_key:
         raise HTTPException(status_code=400, detail="API keys could not be decrypted.")
 
+    worker_url: Optional[str] = None
+    worker_token: Optional[str] = None
+    if req.tts_engine == "colab_indextts":
+        if not integ.indextts_url or not integ.indextts_token_encrypted:
+            raise HTTPException(status_code=400, detail="Connect your Colab IndexTTS-2.5 worker in Settings first.")
+        worker_url = integ.indextts_url
+        worker_token = decrypt_secret(integ.indextts_token_encrypted)
+        if not worker_token:
+            raise HTTPException(status_code=400, detail="Colab worker token could not be decrypted.")
+
     start_p = req.start_page or 1
     end_p = min(page_count, req.end_page or page_count)
     if start_p > end_p or start_p < 1 or end_p > page_count:
@@ -1022,6 +1051,9 @@ async def generate_project_video(
             force_regenerate=req.force_regenerate,
             gemini_key=gemini_key,
             deepgram_key=deepgram_key,
+            tts_engine=req.tts_engine,
+            worker_url=worker_url,
+            worker_token=worker_token,
         )
     )
     _BACKGROUND_TASKS.add(task)
@@ -1092,6 +1124,16 @@ async def regenerate_page_from_prompt(
     deepgram_key = decrypt_secret(integ.deepgram_key_encrypted)
     if not gemini_key or not deepgram_key:
         raise HTTPException(status_code=400, detail="API keys could not be decrypted.")
+
+    worker_url: Optional[str] = None
+    worker_token: Optional[str] = None
+    if req.tts_engine == "colab_indextts":
+        if not integ.indextts_url or not integ.indextts_token_encrypted:
+            raise HTTPException(status_code=400, detail="Connect your Colab IndexTTS-2.5 worker in Settings first.")
+        worker_url = integ.indextts_url
+        worker_token = decrypt_secret(integ.indextts_token_encrypted)
+        if not worker_token:
+            raise HTTPException(status_code=400, detail="Colab worker token could not be decrypted.")
 
     page, page_count = _get_or_extract_page(db, current_user.id, project.id, page_number, commit=False)
     meta = _get_page_meta_segment(db, project.id, page_number)

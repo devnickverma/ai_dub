@@ -117,10 +117,14 @@ class DocProfileSummaryOut(BaseModel):
     language_note: Optional[str] = None
 
 
+TtsEngineOption = Literal["cloud_deepgram", "colab_indextts"]
+
+
 class GenerateVideoRequest(BaseModel):
     start_page: Optional[int] = Field(default=None, ge=1)
     end_page: Optional[int] = Field(default=None, ge=1)
     voice_id: str = "flux-cliff-en"
+    tts_engine: TtsEngineOption = "cloud_deepgram"
     expressivity: Optional[int] = Field(default=0, ge=-2, le=2)
     speed: float = Field(default=1.0, ge=0.5, le=1.5)
     mode: Literal["auto", "exact", "clean", "manga"] = "auto"
@@ -134,6 +138,7 @@ class GenerateVideoRequest(BaseModel):
 class RegeneratePageRequest(BaseModel):
     instruction: str = Field(..., min_length=1, max_length=1000)
     voice_id: Optional[str] = None
+    tts_engine: Optional[TtsEngineOption] = None
     expressivity: Optional[int] = Field(default=None, ge=-2, le=2)
     speed: Optional[float] = Field(default=None, ge=0.5, le=1.5)
     detail_level: Optional[DetailLevelOption] = None

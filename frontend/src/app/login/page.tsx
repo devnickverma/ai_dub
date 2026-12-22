@@ -4,7 +4,7 @@ import React, { useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ArrowRight, Lock } from "lucide-react";
-import { api, ApiError } from "@/lib/api";
+import { api, ApiError, isVerifiedGmail } from "@/lib/api";
 import { useAuth } from "@/components/auth-provider";
 
 export default function LoginPage() {
@@ -18,8 +18,8 @@ export default function LoginPage() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
-    if (!email.includes("@")) {
-      setError("Please enter a valid email address.");
+    if (!isVerifiedGmail(email)) {
+      setError("Only @gmail.com email addresses are allowed.");
       return;
     }
     if (!password) {
@@ -77,7 +77,7 @@ export default function LoginPage() {
                 required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                placeholder="you@example.com"
+                placeholder="you@gmail.com"
                 className="w-full bg-[#0b0f17] border border-slate-800 rounded-md px-3 py-2 text-sm text-slate-100 focus:outline-none focus:border-emerald-500"
               />
             </div>

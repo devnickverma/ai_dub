@@ -2,8 +2,10 @@
 
 from app.models.entities import (
     Base,
+    EmailOtp,
     PdfPage,
     Project,
+    ProjectShare,
     ScriptSegment,
     UsageLog,
     User,
@@ -15,7 +17,9 @@ __all__ = [
     "User",
     "UserIntegration",
     "Project",
+    "ProjectShare",
     "ScriptSegment",
     "PdfPage",
     "UsageLog",
+    "EmailOtp",
 ]

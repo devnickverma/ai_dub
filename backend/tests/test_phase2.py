@@ -60,7 +60,7 @@ def test_auth_lifecycle_and_byok_encryption(test_ctx):
     # Register
     r1 = client.post(
         "/api/auth/register",
-        json={"username": "alice", "email": "alice@example.com", "password": "password123"},
+        json={"username": "alice", "email": "alice@gmail.com", "password": "password123"},
     )
     assert r1.status_code == 200
     assert r1.json()["role"] == "owner"
@@ -69,19 +69,19 @@ def test_auth_lifecycle_and_byok_encryption(test_ctx):
     # Duplicate register -> 409
     r_dup = client.post(
         "/api/auth/register",
-        json={"username": "alice2", "email": "alice@example.com", "password": "password123"},
+        json={"username": "alice2", "email": "alice@gmail.com", "password": "password123"},
     )
     assert r_dup.status_code == 409
 
     # Logout & Login
     client.post("/api/auth/logout")
-    r_login = client.post("/api/auth/login", json={"email": "alice@example.com", "password": "password123"})
+    r_login = client.post("/api/auth/login", json={"email": "alice@gmail.com", "password": "password123"})
     assert r_login.status_code == 200
 
     # /api/auth/me
     r_me = client.get("/api/auth/me")
     assert r_me.status_code == 200
-    assert r_me.json()["email"] == "alice@example.com"
+    assert r_me.json()["email"] == "alice@gmail.com"
 
     # Save Gemini & Deepgram keys
     raw_gemini = "AIzaSyTestPlaintextGeminiKey9988"
@@ -123,7 +123,7 @@ def test_ssrf_guard_blocks_unsafe_urls(test_ctx):
     client, _ = test_ctx
     client.post(
         "/api/auth/register",
-        json={"username": "bob", "email": "bob@example.com", "password": "password123"},
+        json={"username": "bob", "email": "bob@gmail.com", "password": "password123"},
     )
 
     for bad_url in [
@@ -141,11 +141,11 @@ def test_usage_isolation_per_user(test_ctx):
 
     u1 = client.post(
         "/api/auth/register",
-        json={"username": "user1", "email": "u1@example.com", "password": "password123"},
+        json={"username": "user1", "email": "u1@gmail.com", "password": "password123"},
     ).json()
     u2 = client.post(
         "/api/auth/register",
-        json={"username": "user2", "email": "u2@example.com", "password": "password123"},
+        json={"username": "user2", "email": "u2@gmail.com", "password": "password123"},
     ).json()
 
     db = SessionMaker()

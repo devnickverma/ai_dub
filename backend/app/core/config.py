@@ -31,6 +31,17 @@ class Settings(BaseSettings):
     COOKIE_SECURE: bool = False
     STORAGE_DIR: str = "storage"
     MAX_PDF_UPLOAD_MB: int = 50
+    LOCAL_MODELS_DIR: str = r"D:\ai_dub_models"
+
+    @property
+    def effective_models_dir(self) -> Path:
+        cand = Path(self.LOCAL_MODELS_DIR)
+        if cand.drive and Path(cand.drive + "\\").exists():
+            cand.mkdir(parents=True, exist_ok=True)
+            return cand
+        fallback = BACKEND_ROOT / self.STORAGE_DIR / "models_cache"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
 
     @property
     def effective_database_url(self) -> str:

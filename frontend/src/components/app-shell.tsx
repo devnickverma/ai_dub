@@ -20,7 +20,7 @@ import { useAuth } from "@/components/auth-provider";
 const NAV_ITEMS = [
   { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
   { href: "/studio/pdf", label: "PDF Narration", icon: BookOpen },
-  { href: "/studio/dubbing", label: "Video Dubbing", icon: Film },
+  { href: "/studio/video", label: "Video Dubbing", icon: Film },
   { href: "/usage", label: "Usage", icon: BarChart3 },
   { href: "/settings", label: "BYOK Vault", icon: KeyRound },
 ];
@@ -137,8 +137,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               }`}
             >
               <Cpu className="w-3 h-3" />
-              {voiceCloningReady ? "GPU Worker Linked" : "GPU Worker: Optional"}
+              {voiceCloningReady ? "GPU Worker: Connected" : "GPU Worker: Optional"}
             </span>
+
+            <Link
+              href="/settings"
+              className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono border transition ${
+                user.is_email_verified
+                  ? "bg-emerald-950/60 border-emerald-800 text-emerald-300"
+                  : "bg-amber-950/60 border-amber-800 text-amber-300 hover:border-amber-600"
+              }`}
+            >
+              {user.is_email_verified ? "Gmail Verified" : "OTP Unverified"}
+            </Link>
           </div>
 
           <div className="flex items-center gap-3">

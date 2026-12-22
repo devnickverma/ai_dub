@@ -28,9 +28,16 @@ class IntegrationStatusOut(BaseModel):
     updated_at: Optional[datetime] = None
 
 
+class WorkerConfigRequest(BaseModel):
+    worker_url: Optional[str] = None
+    worker_token: Optional[str] = None
+
+
 class WorkerTestRequest(BaseModel):
     indextts_url: Optional[str] = None
     indextts_token: Optional[str] = None
+    worker_url: Optional[str] = None
+    worker_token: Optional[str] = None
 
 
 class WorkerHealthOut(BaseModel):
@@ -38,3 +45,6 @@ class WorkerHealthOut(BaseModel):
     status_code: Optional[int] = None
     url: str
     detail: str
+    engine: Optional[str] = None
+    gpu: Optional[str] = None
+    vram_gb: Optional[float] = None

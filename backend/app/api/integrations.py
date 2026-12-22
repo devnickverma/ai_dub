@@ -1,11 +1,14 @@
 """BYOK API key vault & Colab IndexTTS-2.5 worker endpoints."""
 
+from pathlib import Path
 from typing import Optional
 
 import httpx
 from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import FileResponse
 from sqlalchemy.orm import Session
 
+from app.core.config import BACKEND_ROOT
 from app.core.crypto import decrypt_secret, encrypt_secret, mask_encrypted
 from app.core.database import get_db
 from app.core.security import get_current_user
@@ -14,11 +17,14 @@ from app.models.entities import User, UserIntegration
 from app.schemas.integrations import (
     IntegrationStatusOut,
     IntegrationUpdateRequest,
+    WorkerConfigRequest,
     WorkerHealthOut,
     WorkerTestRequest,
 )
+from app.services import colab_worker_service
 
 router = APIRouter(prefix="/api/integrations", tags=["integrations"])
+worker_router = APIRouter(prefix="/api/worker", tags=["worker"])
 
 
 def _get_or_create_integration(db: Session, user: User) -> UserIntegration:
@@ -142,11 +148,19 @@ async def test_indextts_worker(
         async with httpx.AsyncClient(timeout=5.0, follow_redirects=False) as client:
             resp = await client.get(health_url, headers=headers)
         reachable = 200 <= resp.status_code < 300
+        payload = resp.json() if reachable and resp.headers.get("content-type", "").startswith("application/json") else {}
         return WorkerHealthOut(
             reachable=reachable,
             status_code=resp.status_code,
             url=health_url,
-            detail="Worker healthy" if reachable else f"Worker returned HTTP {resp.status_code}",
+            detail=(
+                f"Connected ({payload.get('engine', 'indextts-2.5')} • {payload.get('gpu', 'GPU')})"
+                if reachable
+                else f"Worker returned HTTP {resp.status_code}"
+            ),
+            engine=payload.get("engine"),
+            gpu=payload.get("gpu"),
+            vram_gb=payload.get("vram_gb"),
         )
     except httpx.HTTPError as exc:
         return WorkerHealthOut(
@@ -155,3 +169,90 @@ async def test_indextts_worker(
             url=health_url,
             detail=f"Connection failed: {type(exc).__name__}",
         )
+
+
+@router.get("/worker", response_model=IntegrationStatusOut)
+def get_worker_integration(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> IntegrationStatusOut:
+    return _to_status_out(_get_or_create_integration(db, current_user))
+
+
+@router.put("/worker", response_model=IntegrationStatusOut)
+def update_worker_integration(
+    req: WorkerConfigRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> IntegrationStatusOut:
+    integ = _get_or_create_integration(db, current_user)
+    if req.worker_url is not None:
+        val = req.worker_url.strip()
+        integ.indextts_url = validate_worker_url(val) if val else None
+    if req.worker_token is not None:
+        tok = req.worker_token.strip()
+        integ.indextts_token_encrypted = encrypt_secret(tok) if tok else None
+    db.commit()
+    db.refresh(integ)
+    return _to_status_out(integ)
+
+
+@router.delete("/worker", response_model=IntegrationStatusOut)
+def delete_worker_integration(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> IntegrationStatusOut:
+    return delete_integration_key("indextts", db=db, current_user=current_user)
+
+
+@router.post("/worker/test", response_model=WorkerHealthOut)
+async def test_worker_integration(
+    req: Optional[WorkerTestRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> WorkerHealthOut:
+    integ = _get_or_create_integration(db, current_user)
+    raw_url = (
+        (req.worker_url if req and req.worker_url else None)
+        or (req.indextts_url if req and req.indextts_url else None)
+        or integ.indextts_url
+        or ""
+    )
+    if not raw_url:
+        raise HTTPException(status_code=400, detail="No Colab worker URL provided or saved.")
+
+    token = (
+        (req.worker_token if req and req.worker_token else None)
+        or (req.indextts_token if req and req.indextts_token else None)
+        or (decrypt_secret(integ.indextts_token_encrypted) if integ.indextts_token_encrypted else "")
+    )
+    try:
+        res = await colab_worker_service.check_worker_health(raw_url, token)
+        return WorkerHealthOut(
+            reachable=True,
+            status_code=200,
+            url=f"{raw_url.rstrip('/')}/health",
+            detail=res["detail"],
+            engine=res.get("engine"),
+            gpu=res.get("gpu"),
+            vram_gb=res.get("vram_gb"),
+        )
+    except HTTPException as exc:
+        return WorkerHealthOut(
+            reachable=False,
+            status_code=exc.status_code,
+            url=f"{raw_url.rstrip('/')}/health",
+            detail=str(exc.detail),
+        )
+
+
+@worker_router.get("/notebook", response_model=None)
+def download_worker_notebook() -> FileResponse:
+    nb_path = BACKEND_ROOT.parent / "colab-worker" / "index_tts2_worker.ipynb"
+    if not nb_path.is_file():
+        raise HTTPException(status_code=404, detail="Colab worker notebook not found.")
+    return FileResponse(
+        path=str(nb_path),
+        media_type="application/x-ipynb+json",
+        filename="index_tts2_worker.ipynb",
+    )

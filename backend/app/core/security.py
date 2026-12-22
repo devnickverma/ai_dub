@@ -1,6 +1,7 @@
 """bcrypt password hashing and HTTP-only JWT session authentication."""
 
 import os
+import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -16,6 +17,23 @@ from app.models.entities import User
 COOKIE_NAME = "saas_session"
 JWT_ALGORITHM = "HS256"
 TOKEN_EXPIRE_HOURS = 24 * 7
+_GMAIL_RE = re.compile(r"^[a-z0-9](?:[a-z0-9.+_-]{0,62}[a-z0-9])?@gmail\.com$")
+
+
+def normalize_gmail(email: str) -> str:
+    """Trim and lowercase an email address."""
+    return (email or "").strip().lower()
+
+
+def is_verified_gmail(email: str) -> bool:
+    """Return True only when the normalized email has an exact @gmail.com domain."""
+    norm = normalize_gmail(email)
+    if not norm or "@" not in norm:
+        return False
+    local = norm.split("@", 1)[0]
+    if ".." in local:
+        return False
+    return bool(_GMAIL_RE.match(norm))
 
 
 def _jwt_secret() -> str:

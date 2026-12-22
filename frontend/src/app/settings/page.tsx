@@ -1,23 +1,33 @@
 "use client";
 
 import React, { useEffect, useState } from "react";
-import { CheckCircle2, Cpu, KeyRound, ShieldAlert, Trash2, Wifi } from "lucide-react";
+import { CheckCircle2, ChevronDown, Copy, Cpu, Download, KeyRound, ShieldAlert, Trash2, Wifi } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { useAuth } from "@/components/auth-provider";
 import { api, ApiError, IntegrationStatusOut, TtsProvider, WorkerHealthOut } from "@/lib/api";
 
 export default function SettingsPage() {
-  const { refreshUser } = useAuth();
+  const { user, refreshUser } = useAuth();
   const [status, setStatus] = useState<IntegrationStatusOut | null>(null);
   const [geminiInput, setGeminiInput] = useState("");
   const [deepgramInput, setDeepgramInput] = useState("");
   const [workerUrlInput, setWorkerUrlInput] = useState("");
   const [workerTokenInput, setWorkerTokenInput] = useState("");
   const [preferredProvider, setPreferredProvider] = useState<TtsProvider>("gemini_tts");
+  const [otpCode, setOtpCode] = useState("");
+  const [otpSentHint, setOtpSentHint] = useState<string | null>(null);
 
   const [banner, setBanner] = useState<{ type: "ok" | "err"; msg: string } | null>(null);
   const [workerTest, setWorkerTest] = useState<WorkerHealthOut | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  const [showColabSnippet, setShowColabSnippet] = useState(false);
+  const [copiedSnippet, setCopiedSnippet] = useState(false);
+
+  const universalColabSnippet = `!git clone https://github.com/index-tts/index-tts.git /content/index-tts || true
+!cd /content/index-tts && pip install -q uv && uv sync --all-extras
+!/content/index-tts/.venv/bin/python -m pip install -q fastapi uvicorn python-multipart huggingface_hub
+!/content/index-tts/.venv/bin/huggingface-cli download IndexTeam/IndexTTS-2.5 --local-dir /content/index-tts/checkpoints
+# Or download the full 1-click notebook via "Download Colab Notebook (.ipynb)" above.`;
 
   useEffect(() => {
     let active = true;
@@ -132,6 +142,40 @@ export default function SettingsPage() {
     }
   }
 
+  async function handleRequestOtp() {
+    setBanner(null);
+    setBusy("otp-req");
+    try {
+      const res = await api.requestOtp();
+      setOtpSentHint(`6-digit OTP sent to ${res.email} (expires in ${Math.round(res.expires_in_seconds / 60)} min).`);
+      setBanner({ type: "ok", msg: `Verification code sent to ${res.email}.` });
+    } catch (e) {
+      setBanner({ type: "err", msg: e instanceof ApiError ? e.message : "Failed to send OTP." });
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleVerifyOtp() {
+    setBanner(null);
+    if (!/^\d{6}$/.test(otpCode.trim())) {
+      setBanner({ type: "err", msg: "Enter the 6-digit numeric OTP code." });
+      return;
+    }
+    setBusy("otp-ver");
+    try {
+      await api.verifyOtp(otpCode.trim());
+      setOtpCode("");
+      setOtpSentHint(null);
+      await refreshUser();
+      setBanner({ type: "ok", msg: "Gmail verified via OTP! Project sharing is now unlocked." });
+    } catch (e) {
+      setBanner({ type: "err", msg: e instanceof ApiError ? e.message : "OTP verification failed." });
+    } finally {
+      setBusy(null);
+    }
+  }
+
   return (
     <AppShell>
       <div className="max-w-4xl mx-auto space-y-6">
@@ -154,6 +198,60 @@ export default function SettingsPage() {
             <span>{banner.msg}</span>
           </div>
         )}
+
+        {/* Account Email & OTP Verification */}
+        <div className="border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-3">
+          <div className="flex items-center justify-between flex-wrap gap-2">
+            <div>
+              <h2 className="text-xs font-mono font-semibold text-slate-200 uppercase tracking-wider">
+                Gmail Identity &amp; OTP Verification
+              </h2>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Signed in as <span className="font-mono text-slate-200">{user?.email}</span>. OTP verification unlocks project sharing with other <span className="font-mono">@gmail.com</span> accounts.
+              </p>
+            </div>
+            <span
+              className={`px-2.5 py-0.5 rounded-full text-[11px] font-mono border ${
+                user?.is_email_verified
+                  ? "bg-emerald-950/60 border-emerald-800 text-emerald-300"
+                  : "bg-amber-950/60 border-amber-800 text-amber-300"
+              }`}
+            >
+              {user?.is_email_verified ? "Gmail OTP Verified" : "Unverified"}
+            </span>
+          </div>
+
+          {!user?.is_email_verified && (
+            <div className="flex flex-wrap items-center gap-2 pt-1">
+              <button
+                type="button"
+                disabled={busy === "otp-req"}
+                onClick={handleRequestOtp}
+                className="px-3 py-2 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold disabled:opacity-50 transition"
+              >
+                {busy === "otp-req" ? "Sending..." : "Send 6-Digit OTP"}
+              </button>
+              <input
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                value={otpCode}
+                onChange={(e) => setOtpCode(e.target.value.replace(/\D/g, "").slice(0, 6))}
+                placeholder="123456"
+                className="w-28 bg-[#0b0f17] border border-slate-700 rounded-md px-3 py-2 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
+              />
+              <button
+                type="button"
+                disabled={busy === "otp-ver" || otpCode.length !== 6}
+                onClick={handleVerifyOtp}
+                className="px-3 py-2 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 transition"
+              >
+                {busy === "otp-ver" ? "Verifying..." : "Verify OTP"}
+              </button>
+              {otpSentHint && <span className="text-[11px] text-slate-400">{otpSentHint}</span>}
+            </div>
+          )}
+        </div>
 
         {/* Cloud API Keys */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
@@ -347,10 +445,51 @@ export default function SettingsPage() {
                 className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-red-900/70 bg-red-950/40 hover:bg-red-900/50 text-red-300 text-xs transition"
               >
                 <Trash2 className="w-3.5 h-3.5" />
-                Remove
+                Disconnect
               </button>
             )}
+            <a
+              href="/api/worker/notebook"
+              download="index_tts2_worker.ipynb"
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border border-amber-800/70 bg-amber-950/40 hover:bg-amber-900/50 text-amber-200 text-xs font-medium transition"
+            >
+              <Download className="w-3.5 h-3.5" />
+              Download Colab Notebook (.ipynb)
+            </a>
+            <button
+              type="button"
+              onClick={() => setShowColabSnippet((v) => !v)}
+              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-md border border-slate-700 bg-[#0b0f17] hover:bg-slate-800 text-slate-300 text-xs transition"
+            >
+              <ChevronDown className={`w-3.5 h-3.5 transition-transform ${showColabSnippet ? "rotate-180" : ""}`} />
+              Copy Universal Colab Cell
+            </button>
           </div>
+
+          {showColabSnippet && (
+            <div className="border border-slate-800 bg-[#0b0f17] rounded-lg p-3 space-y-2">
+              <div className="flex items-center justify-between">
+                <span className="text-[10px] font-mono text-slate-400">
+                  Run on a free Google Colab T4 GPU (or download the full .ipynb notebook above)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    navigator.clipboard?.writeText(universalColabSnippet);
+                    setCopiedSnippet(true);
+                    setTimeout(() => setCopiedSnippet(false), 1800);
+                  }}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-[11px] font-mono text-slate-200"
+                >
+                  <Copy className="w-3 h-3" />
+                  {copiedSnippet ? "Copied!" : "Copy"}
+                </button>
+              </div>
+              <pre className="text-[11px] font-mono text-emerald-300 overflow-x-auto whitespace-pre-wrap">
+                {universalColabSnippet}
+              </pre>
+            </div>
+          )}
 
           {workerTest && (
             <div
