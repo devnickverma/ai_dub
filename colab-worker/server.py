@@ -1,16 +1,19 @@
 """
-Optional Google Colab GPU Inference & Direct-Upload Dubbing Worker (IndexTTS-2.5).
+Google Colab T4 GPU Inference & Direct-Upload Dubbing Worker.
 Protected by Authorization: Bearer <WORKER_TOKEN> and exposed via Cloudflare Quick Tunnel.
-Zero Google Drive usage: all jobs run in ephemeral /content/jobs/<job_id>/ and auto-clean after download.
+Zero Google Drive usage: ephemeral /content/jobs/<job_id>/ with auto-cleanup after download.
 """
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import uuid
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -21,8 +24,37 @@ from starlette.background import BackgroundTask
 
 SUPPORTED_LANGS = {"EN", "ZH", "JA", "ES", "AR"}
 JOBS_ROOT = Path(os.environ.get("WORKER_JOBS_DIR", "/content/jobs"))
+REF_CACHE_DIR = JOBS_ROOT / "_ref_cache"
 
-app = FastAPI(title="AI Audio Studio — IndexTTS-2.5 Colab Worker", version="1.1.0")
+_TTS_ENGINE = None
+_TTS_LOCK = threading.Lock()
+_TTS_LOADING = False
+_LOAD_ERROR: Optional[str] = None
+_ENGINE_NAME = "indextts-2.5"
+_GPU_NAME = "CPU"
+_VRAM_GB = 0.0
+_VOICE_STATE_CACHE: dict[str, Any] = {}
+_JOBS: dict[str, dict[str, Any]] = {}
+_JOBS_LOCK = threading.Lock()
+
+
+def _preload_tts_bg() -> None:
+    try:
+        _ensure_tts_loaded()
+    except Exception as exc:
+        print(f"[WORKER] Background preload failed: {type(exc).__name__}: {exc}", flush=True)
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    JOBS_ROOT.mkdir(parents=True, exist_ok=True)
+    REF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    if os.environ.get("INDEXTTS_PRELOAD", "1") == "1":
+        threading.Thread(target=_preload_tts_bg, daemon=True).start()
+    yield
+
+
+app = FastAPI(title="AI Audio Studio — Cloud GPU Worker", version="1.3.0", lifespan=_lifespan)
 
 _cors_raw = os.environ.get("CORS_ORIGINS", "*")
 _cors_origins = [o.strip() for o in _cors_raw.split(",") if o.strip()] or ["*"]
@@ -33,13 +65,6 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
-
-_TTS_ENGINE = None
-_ENGINE_NAME = "indextts-2.5"
-_GPU_NAME = "CPU"
-_VRAM_GB = 0.0
-_JOBS: dict[str, dict[str, Any]] = {}
-_JOBS_LOCK = threading.Lock()
 
 
 def _verify_token(authorization: Optional[str] = Header(default=None)) -> None:
@@ -54,77 +79,146 @@ def _verify_token(authorization: Optional[str] = Header(default=None)) -> None:
 
 
 def _ensure_tts_loaded():
-    global _TTS_ENGINE, _ENGINE_NAME, _GPU_NAME, _VRAM_GB
+    global _TTS_ENGINE, _TTS_LOADING, _LOAD_ERROR, _ENGINE_NAME, _GPU_NAME, _VRAM_GB
     if _TTS_ENGINE is not None:
         return _TTS_ENGINE
 
-    import torch
+    with _TTS_LOCK:
+        if _TTS_ENGINE is not None:
+            return _TTS_ENGINE
+        _TTS_LOADING = True
+        _LOAD_ERROR = None
+        try:
+            import torch
 
-    if torch.cuda.is_available():
-        _GPU_NAME = torch.cuda.get_device_name(0)
-        _VRAM_GB = round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 2)
-        major, _ = torch.cuda.get_device_capability(0)
-        use_bf16 = major >= 8  # L4 / A100 only; False on Colab T4 (sm_75)
-        use_fp16 = not use_bf16
-    else:
-        use_bf16 = False
-        use_fp16 = False
+            if torch.cuda.is_available():
+                torch.backends.cudnn.benchmark = True
+                torch.set_float32_matmul_precision("high")
+                _GPU_NAME = torch.cuda.get_device_name(0)
+                _VRAM_GB = round(torch.cuda.get_device_properties(0).total_memory / (1024**3), 2)
+                major, _ = torch.cuda.get_device_capability(0)
+                use_bf16 = major >= 8  # L4 / A100 only; False on Colab T4 (sm_75)
+                use_fp16 = not use_bf16
+            else:
+                use_bf16 = False
+                use_fp16 = False
 
-    try:
-        from indextts.utils.examples_downloader import ensure_examples_available
+            try:
+                from indextts.utils.examples_downloader import ensure_examples_available
 
-        ensure_examples_available()
-    except Exception as exc:
-        print(f"[WORKER] ensure_examples_available warning: {exc}", flush=True)
+                ensure_examples_available()
+            except Exception as exc:
+                print(f"[WORKER] ensure_examples_available warning: {exc}", flush=True)
 
-    ckpt_dir = os.environ.get("INDEXTTS_CKPT_DIR", "/content/index-tts/checkpoints")
-    cfg_path = os.path.join(ckpt_dir, "config.yaml")
+            ckpt_dir = os.environ.get("INDEXTTS_CKPT_DIR", "/content/index-tts/checkpoints")
+            cfg_path = os.path.join(ckpt_dir, "config.yaml")
 
-    try:
-        from indextts.infer_v2_5 import IndexTTS2
+            try:
+                from indextts.infer_v2_5 import IndexTTS2
 
-        _ENGINE_NAME = "indextts-2.5"
-    except ImportError:
-        from indextts.infer_v2 import IndexTTS2
+                _ENGINE_NAME = "indextts-2.5"
+            except ImportError:
+                from indextts.infer_v2 import IndexTTS2
 
-        _ENGINE_NAME = "indextts-2"
+                _ENGINE_NAME = "indextts-2"
 
-    init_kwargs = {
-        "cfg_path": cfg_path,
-        "model_dir": ckpt_dir,
-        "use_fp16": use_fp16,
-        "use_cuda_kernel": torch.cuda.is_available(),
+            init_kwargs = {
+                "cfg_path": cfg_path,
+                "model_dir": ckpt_dir,
+                "use_fp16": use_fp16,
+                "use_cuda_kernel": torch.cuda.is_available(),
+            }
+            import inspect
+
+            sig = inspect.signature(IndexTTS2.__init__).parameters
+            if "use_bf16" in sig:
+                init_kwargs["use_bf16"] = use_bf16
+            if "use_qwen_emo" in sig:
+                init_kwargs["use_qwen_emo"] = False
+
+            _TTS_ENGINE = IndexTTS2(**init_kwargs)
+            return _TTS_ENGINE
+        except Exception as exc:
+            _LOAD_ERROR = f"{type(exc).__name__}: {exc}"
+            raise
+        finally:
+            _TTS_LOADING = False
+
+
+@app.get("/")
+def root_status() -> dict:
+    return {
+        "status": "ok",
+        "service": "ai-dub-colab-worker",
+        "engine": _ENGINE_NAME,
+        "gpu": _GPU_NAME,
+        "vram_gb": _VRAM_GB,
+        "ready": _TTS_ENGINE is not None,
+        "loading": _TTS_LOADING,
+        "load_error": _LOAD_ERROR,
     }
-    import inspect
-
-    sig = inspect.signature(IndexTTS2.__init__).parameters
-    if "use_bf16" in sig:
-        init_kwargs["use_bf16"] = use_bf16
-    if "use_qwen_emo" in sig:
-        init_kwargs["use_qwen_emo"] = False
-
-    _TTS_ENGINE = IndexTTS2(**init_kwargs)
-    return _TTS_ENGINE
-
-
-@app.on_event("startup")
-def _startup() -> None:
-    JOBS_ROOT.mkdir(parents=True, exist_ok=True)
-    if os.environ.get("INDEXTTS_PRELOAD", "1") == "1":
-        _ensure_tts_loaded()
 
 
 @app.get("/health", dependencies=[Depends(_verify_token)])
 def health() -> dict:
-    engine = _ensure_tts_loaded()
     return {
         "status": "ok",
         "engine": _ENGINE_NAME,
         "gpu": _GPU_NAME,
         "vram_gb": _VRAM_GB,
-        "ready": engine is not None,
+        "ready": _TTS_ENGINE is not None,
+        "loading": _TTS_LOADING,
+        "load_error": _LOAD_ERROR,
+        "cached_voices": len(_VOICE_STATE_CACHE),
         "storage_mode": "ephemeral_local_only",
     }
+
+
+def _separate_vocals_gpu_or_fast(in_video: Path, job_dir: Path) -> tuple[Path, Optional[Path]]:
+    """Extract 44.1kHz stereo audio and run fast GPU stem separation if CUDA + demucs are available."""
+    src_44k = job_dir / "src_44k.wav"
+    subprocess.run(
+        ["ffmpeg", "-y", "-i", str(in_video), "-vn", "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(src_44k)],
+        capture_output=True,
+        check=True,
+    )
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            demucs_out = job_dir / "demucs"
+            res = subprocess.run(
+                [
+                    sys.executable, "-m", "demucs",
+                    "-n", "htdemucs",
+                    "--two-stems", "vocals",
+                    "-d", "cuda",
+                    "--shifts", "0",
+                    "--overlap", "0.1",
+                    "-o", str(demucs_out),
+                    str(src_44k),
+                ],
+                capture_output=True,
+                timeout=180,
+            )
+            if res.returncode == 0:
+                voc = next(demucs_out.rglob("vocals.wav"), None)
+                no_voc = next(demucs_out.rglob("no_vocals.wav"), None)
+                if voc and voc.is_file():
+                    return voc, no_voc
+    except Exception:
+        pass
+    return src_44k, None
+
+
+def _cache_speaker_ref_key(ref_path: Path) -> str:
+    st = ref_path.stat()
+    key = f"{ref_path.resolve()}::{st.st_mtime_ns}:{st.st_size}"
+    if key not in _VOICE_STATE_CACHE:
+        if len(_VOICE_STATE_CACHE) > 64:
+            _VOICE_STATE_CACHE.clear()
+        _VOICE_STATE_CACHE[key] = str(ref_path)
+    return key
 
 
 def _run_tts_infer(
@@ -138,7 +232,9 @@ def _run_tts_infer(
     parsed_vector: Optional[list[float]] = None,
 ) -> None:
     import inspect
+    import torch
 
+    _cache_speaker_ref_key(ref_path)
     infer_sig = inspect.signature(engine.infer).parameters
     infer_kwargs = {
         "spk_audio_prompt": str(ref_path),
@@ -156,9 +252,10 @@ def _run_tts_infer(
     if "use_emo_text" in infer_sig:
         infer_kwargs["use_emo_text"] = False
 
-    engine.infer(**infer_kwargs)
+    with torch.inference_mode():
+        engine.infer(**infer_kwargs)
     if not out_path.is_file():
-        raise RuntimeError("IndexTTS2 failed to produce output WAV.")
+        raise RuntimeError("GPU TTS failed to produce output WAV.")
 
 
 @app.post("/synthesize", dependencies=[Depends(_verify_token)])
@@ -178,7 +275,7 @@ async def synthesize(
     if lang_code not in SUPPORTED_LANGS:
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported lang '{lang_code}'. IndexTTS-2.5 supports: {', '.join(sorted(SUPPORTED_LANGS))}.",
+            detail=f"Unsupported lang '{lang_code}'. Supported: {', '.join(sorted(SUPPORTED_LANGS))}.",
         )
 
     clamped_alpha = max(0.0, min(1.0, float(emo_alpha)))
@@ -193,25 +290,53 @@ async def synthesize(
         except Exception as exc:
             raise HTTPException(status_code=400, detail=f"Invalid emo_vector JSON: {exc}") from exc
 
-    engine = _ensure_tts_loaded()
+    try:
+        engine = _ensure_tts_loaded()
+    except Exception as exc:
+        raise HTTPException(
+            status_code=503,
+            detail=f"Colab worker model failed to load ({type(exc).__name__}): {exc}",
+        ) from exc
 
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
+        default_ref = Path(os.environ.get("INDEXTTS_DEFAULT_REF", "/content/index-tts/examples/voice_01.wav"))
         if speaker_wav is not None:
-            ref_path = tmp / "ref.wav"
             ref_bytes = await speaker_wav.read()
             if not ref_bytes:
                 raise HTTPException(status_code=400, detail="Uploaded speaker_wav is empty.")
-            ref_path.write_bytes(ref_bytes)
+            REF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+            ref_hash = hashlib.sha256(ref_bytes).hexdigest()[:16]
+            ref_path = REF_CACHE_DIR / f"ref_{ref_hash}_24k.wav"
+            if not ref_path.is_file():
+                raw_ref = tmp / "raw_ref.wav"
+                raw_ref.write_bytes(ref_bytes)
+                conv = subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(raw_ref), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(ref_path)],
+                    capture_output=True,
+                )
+                if conv.returncode != 0 or not ref_path.is_file() or ref_path.stat().st_size < 4000:
+                    ref_path.unlink(missing_ok=True)
+                    ref_path = default_ref
         else:
-            default_ref = Path(os.environ.get("INDEXTTS_DEFAULT_REF", "/content/index-tts/examples/voice_01.wav"))
             if not default_ref.is_file():
-                raise HTTPException(status_code=500, detail="Default reference audio examples/voice_01.wav not found.")
+                raise HTTPException(status_code=500, detail="Default reference audio not found.")
             ref_path = default_ref
 
         out_path = tmp / "out.wav"
-        _run_tts_infer(engine, ref_path, clean_text, out_path, lang_code, clamped_alpha, clamped_dur, parsed_vector)
-        wav_bytes = out_path.read_bytes()
+        try:
+            _run_tts_infer(engine, ref_path, clean_text, out_path, lang_code, clamped_alpha, clamped_dur, parsed_vector)
+            wav_bytes = out_path.read_bytes()
+        except HTTPException:
+            raise
+        except Exception as exc:
+            import traceback
+
+            traceback.print_exc()
+            raise HTTPException(
+                status_code=500,
+                detail=f"Colab worker synthesis error ({type(exc).__name__}): {exc}",
+            ) from exc
 
     return Response(content=wav_bytes, media_type="audio/wav")
 
@@ -230,12 +355,10 @@ def _process_direct_job(job_id: str, job_dir: Path, lang_code: str, text_overrid
             _JOBS[job_id]["progress"] = 20
 
         in_video = job_dir / "input.mp4"
-        ref_wav = job_dir / "ref.wav"
-        dub_wav = job_dir / "dub.wav"
-        out_video = job_dir / "output.mp4"
-
+        voc_wav, no_voc_wav = _separate_vocals_gpu_or_fast(in_video, job_dir)
+        ref_wav = job_dir / "ref_8s.wav"
         subprocess.run(
-            ["ffmpeg", "-y", "-i", str(in_video), "-vn", "-ac", "1", "-ar", "24000", "-t", "8", str(ref_wav)],
+            ["ffmpeg", "-y", "-i", str(voc_wav), "-ac", "1", "-ar", "24000", "-t", "8", str(ref_wav)],
             capture_output=True,
         )
         default_ref = Path(os.environ.get("INDEXTTS_DEFAULT_REF", "/content/index-tts/examples/voice_01.wav"))
@@ -244,28 +367,49 @@ def _process_direct_job(job_id: str, job_dir: Path, lang_code: str, text_overrid
         with _JOBS_LOCK:
             _JOBS[job_id]["progress"] = 50
 
+        dub_wav = job_dir / "dub.wav"
         engine = _ensure_tts_loaded()
         _run_tts_infer(engine, use_ref, text_override, dub_wav, lang_code, emo_alpha, 1.0)
 
         with _JOBS_LOCK:
-            _JOBS[job_id]["progress"] = 80
+            _JOBS[job_id]["progress"] = 82
 
-        subprocess.run(
-            [
-                "ffmpeg", "-y",
-                "-i", str(in_video),
-                "-i", str(dub_wav),
-                "-map", "0:v:0",
-                "-map", "1:a:0",
-                "-c:v", "copy",
-                "-c:a", "aac",
-                "-ar", "24000",
-                "-shortest",
-                str(out_video),
-            ],
-            capture_output=True,
-            check=True,
-        )
+        out_video = job_dir / "output.mp4"
+        if no_voc_wav and no_voc_wav.is_file():
+            subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-i", str(in_video),
+                    "-i", str(dub_wav),
+                    "-i", str(no_voc_wav),
+                    "-filter_complex", "[1:a]aresample=24000,apad[v];[2:a]aresample=24000,volume=0.20[bg];[v][bg]amix=inputs=2:duration=first[aout]",
+                    "-map", "0:v:0",
+                    "-map", "[aout]",
+                    "-c:v", "copy",
+                    "-c:a", "aac",
+                    "-shortest",
+                    str(out_video),
+                ],
+                capture_output=True,
+                check=True,
+            )
+        else:
+            subprocess.run(
+                [
+                    "ffmpeg", "-y",
+                    "-i", str(in_video),
+                    "-i", str(dub_wav),
+                    "-map", "0:v:0",
+                    "-map", "1:a:0",
+                    "-c:v", "copy",
+                    "-c:a", "aac",
+                    "-ar", "24000",
+                    "-shortest",
+                    str(out_video),
+                ],
+                capture_output=True,
+                check=True,
+            )
 
         with _JOBS_LOCK:
             _JOBS[job_id]["status"] = "completed"

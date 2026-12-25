@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { AppShell } from "@/components/app-shell";
 import { useAuth } from "@/components/auth-provider";
+import { ConfirmDeleteModal } from "@/components/confirm-delete-modal";
 import {
   api,
   ApiError,
@@ -147,6 +148,8 @@ export default function PdfStudioPage() {
   const [startPage, setStartPage] = useState<number>(1);
   const [endPage, setEndPage] = useState<number>(1);
   const [skipPages, setSkipPages] = useState<string>("");
+  const [autoSkipBoilerplate, setAutoSkipBoilerplate] = useState<boolean>(false);
+  const [includeSubtitles, setIncludeSubtitles] = useState<boolean>(true);
   const [docType, setDocType] = useState<DocTypeOption>("auto");
   const [detailLevel, setDetailLevel] = useState<DetailLevelOption>("moderate");
   const [customBrief, setCustomBrief] = useState<string>("");
@@ -304,6 +307,17 @@ export default function PdfStudioPage() {
     }
   }
 
+  const [deleteTarget, setDeleteTarget] = useState<PdfProjectSummaryOut | null>(null);
+  const [deleting, setDeleting] = useState(false);
+
+  async function confirmDeleteProject() {
+    if (!deleteTarget) return;
+    setDeleting(true);
+    await handleDeleteProject(deleteTarget.id);
+    setDeleting(false);
+    setDeleteTarget(null);
+  }
+
   async function handleGenerateVideo(forceRegenerate = false) {
     if (!activeProject || generatingLockRef.current || isRunning) return;
     if (docType === "other_custom" && !customBrief.trim()) {
@@ -315,7 +329,7 @@ export default function PdfStudioPage() {
     const s = Math.max(1, Math.min(activeProject.page_count, startPage));
     const e = Math.max(s, Math.min(activeProject.page_count, endPage));
     try {
-      const st = await api.generatePdfVideo(activeProject.id, {
+      await api.generatePdfVideo(activeProject.id, {
         start_page: s,
         end_page: e,
         voice_id: voiceId,
@@ -324,11 +338,13 @@ export default function PdfStudioPage() {
         doc_type: docType,
         detail_level: detailLevel,
         skip_pages: skipPages.trim() || undefined,
+        auto_skip_boilerplate: autoSkipBoilerplate,
+        include_subtitles: includeSubtitles,
         custom_brief: docType === "other_custom" ? customBrief.trim() : undefined,
         force_regenerate: forceRegenerate,
       });
-      setJobStatus(st);
-      startPolling(activeProject.id);
+      stopPolling();
+      router.push("/library");
     } catch (err) {
       setErrorMsg(err instanceof ApiError ? err.message : "Could not start video generation.");
     } finally {
@@ -422,14 +438,14 @@ export default function PdfStudioPage() {
             <div className="flex items-center gap-3">
               <Lock className="w-5 h-5 text-amber-400 shrink-0" />
               <div className="text-xs text-slate-200">
-                <strong>Locked:</strong> Save your Gemini and Deepgram API keys in the BYOK Vault to unlock PDF Video Narration.
+                <strong>Locked:</strong> Add your API keys in Settings to unlock PDF Narration.
               </div>
             </div>
             <Link
               href="/settings"
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition"
             >
-              Go to BYOK Vault
+              Configure Keys
               <ArrowRight className="w-3.5 h-3.5" />
             </Link>
           </div>
@@ -502,57 +518,76 @@ export default function PdfStudioPage() {
             </form>
 
             <div className="lg:col-span-2 border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-4">
-              <div className="flex items-center justify-between">
-                <div className="text-xs font-mono text-slate-400">YOUR PDF LIBRARY</div>
-                <span className="text-[11px] font-mono text-slate-500">{projects.length} documents</span>
+              <div className="flex items-center justify-between flex-wrap gap-2">
+                <div className="text-xs font-mono text-slate-400">DRAFT PDF DOCUMENTS</div>
+                <Link href="/library" className="text-xs font-mono text-sky-400 hover:text-sky-300 hover:underline">
+                  View completed in Library &rarr;
+                </Link>
               </div>
 
-              {loadingLibrary ? (
-                <div className="py-12 flex items-center justify-center gap-2 text-xs text-slate-400">
-                  <Loader2 className="w-4 h-4 animate-spin text-emerald-400" />
-                  Loading PDF projects...
-                </div>
-              ) : projects.length === 0 ? (
-                <div className="py-12 text-center space-y-2 border border-slate-800/80 rounded-lg bg-[#0b0f17]">
-                  <BookOpen className="w-7 h-7 text-slate-500 mx-auto" />
-                  <p className="text-xs text-slate-300">No PDFs uploaded yet.</p>
-                  <p className="text-[11px] text-slate-500">Upload a PDF on the left to generate a narrated MP4 video.</p>
-                </div>
-              ) : (
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  {projects.map((p) => (
-                    <div
-                      key={p.id}
-                      className="border border-slate-800 bg-[#0b0f17] rounded-lg p-4 flex flex-col justify-between gap-3"
-                    >
-                      <div className="space-y-1">
-                        <h3 className="text-sm font-semibold text-slate-100 line-clamp-1">{p.title}</h3>
-                        <p className="text-[11px] font-mono text-slate-400">
-                          {p.page_count} pages &bull; {p.generated_pages_count} narrated
-                        </p>
-                      </div>
-                      <div className="flex items-center justify-between gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => openProject(p.id)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-medium transition"
-                        >
-                          <Film className="w-3.5 h-3.5" />
-                          Open
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => handleDeleteProject(p.id)}
-                          className="p-1.5 rounded border border-slate-800 hover:border-red-800 hover:bg-red-950/40 text-slate-400 hover:text-red-300 transition"
-                          title="Delete project"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
+              {(() => {
+                const draftPdfs = projects.filter(
+                  (p) => p.queue_status !== "completed" && p.generated_pages_count === 0
+                );
+                if (loadingLibrary) {
+                  return (
+                    <div className="py-12 flex items-center justify-center gap-2 text-xs text-slate-400">
+                      <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
+                      Loading PDF projects...
                     </div>
-                  ))}
-                </div>
-              )}
+                  );
+                }
+                if (draftPdfs.length === 0) {
+                  return (
+                    <div className="py-12 text-center space-y-2 border border-white/10 rounded-xl bg-black/40">
+                      <BookOpen className="w-7 h-7 text-slate-500 mx-auto" />
+                      <p className="text-xs text-slate-300">No ungenerated PDFs waiting here.</p>
+                      <p className="text-[11px] text-slate-500">
+                        Upload a new PDF on the left, or view completed narrations in{" "}
+                        <Link href="/library" className="text-sky-400 hover:underline">
+                          Library
+                        </Link>
+                        .
+                      </p>
+                    </div>
+                  );
+                }
+                return (
+                  <div className="space-y-2.5">
+                    {draftPdfs.slice(0, 8).map((p) => (
+                      <div
+                        key={p.id}
+                        className="border border-white/10 bg-black/40 rounded-xl px-4 py-3 flex items-center justify-between gap-3"
+                      >
+                        <div className="min-w-0 flex-1 space-y-0.5">
+                          <h3 className="text-sm font-semibold text-white truncate">{p.title}</h3>
+                          <p className="text-[11px] font-mono text-slate-400">
+                            {p.page_count} pages &bull; Uploaded {new Date(p.created_at).toLocaleString()}
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => openProject(p.id)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium transition"
+                          >
+                            <Film className="w-3.5 h-3.5" />
+                            Open
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeleteTarget(p)}
+                            className="p-1.5 rounded-lg border border-white/10 hover:border-red-500/50 hover:bg-red-950/40 text-slate-400 hover:text-red-300 transition"
+                            title="Delete project"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
           </div>
         ) : (
@@ -604,6 +639,28 @@ export default function PdfStudioPage() {
                   {countSkippedInRange(skipPages, startPage, endPage)} page(s) in range will be skipped before generation.
                 </p>
               )}
+
+              <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  disabled={isRunning}
+                  checked={autoSkipBoilerplate}
+                  onChange={(e) => setAutoSkipBoilerplate(e.target.checked)}
+                  className="rounded border-slate-700 bg-[#0b0f17] accent-emerald-500"
+                />
+                <span>Auto-skip cover / legal / references</span>
+              </label>
+
+              <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  disabled={isRunning}
+                  checked={includeSubtitles}
+                  onChange={(e) => setIncludeSubtitles(e.target.checked)}
+                  className="rounded border-slate-700 bg-[#0b0f17] accent-emerald-500"
+                />
+                <span>Include Subtitles (max 2 lines)</span>
+              </label>
 
               <div>
                 <label className="block text-[10px] font-mono text-slate-400 mb-1">Detail Level</label>
@@ -665,7 +722,7 @@ export default function PdfStudioPage() {
 
               <div className="grid grid-cols-3 gap-2">
                 <div className="col-span-2">
-                  <label className="block text-[10px] font-mono text-slate-400 mb-1">Deepgram Flux Voice</label>
+                  <label className="block text-[10px] font-mono text-slate-400 mb-1">Narrator Voice</label>
                   <select
                     disabled={isRunning}
                     value={voiceId}
@@ -787,7 +844,7 @@ export default function PdfStudioPage() {
                     controls
                     playsInline
                     src={`/api/pdf/projects/${activeProject.id}/video?t=${videoVersion}`}
-                    className="w-full max-h-[60vh] rounded-lg bg-black border border-slate-800"
+                    className="w-full max-w-xl max-h-[300px] mx-auto block rounded-lg bg-black border border-slate-800"
                   />
 
                   <div className="flex flex-wrap items-center gap-2.5 pt-1">
@@ -837,7 +894,7 @@ export default function PdfStudioPage() {
                     {isRunning ? "Building your narrated video..." : "No video generated yet"}
                   </p>
                   <p className="text-xs text-slate-400 max-w-md mx-auto">
-                    Choose a page range and Deepgram Flux voice on the left, then click <strong>Generate Video</strong> to render all pages into one playable MP4.
+                    Choose a page range and narrator voice on the left, then click <strong>Generate Video</strong> to render all pages into one playable MP4.
                   </p>
                 </div>
               )}
@@ -845,6 +902,14 @@ export default function PdfStudioPage() {
           </div>
         )}
       </div>
+      <ConfirmDeleteModal
+        open={Boolean(deleteTarget)}
+        title={deleteTarget?.title || ""}
+        itemLabel="PDF project"
+        busy={deleting}
+        onCancel={() => setDeleteTarget(null)}
+        onConfirm={confirmDeleteProject}
+      />
     </AppShell>
   );
 }

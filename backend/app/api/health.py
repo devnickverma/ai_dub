@@ -5,7 +5,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_verified_user
+from app.core.security import get_current_user
 from app.models.entities import User, UserIntegration
 from app.services import gemini_service, video_service
 
@@ -25,7 +25,7 @@ def health_check(db: Session = Depends(get_db)) -> dict[str, str]:
 @router.get("/diagnostics")
 def health_diagnostics(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> dict[str, object]:
     """Return safe boolean diagnostics (never exposes key values or .env contents)."""
     db_ok = True

@@ -1,5 +1,6 @@
 """Phase 5 Video Dubbing service: multilingual Nova-3 STT, F0 pitch gender matching, dB/distance matching & FFmpeg mux."""
 
+import asyncio
 import json
 import re
 import shutil
@@ -428,7 +429,52 @@ def parse_deepgram_utterances(dg_json: dict[str, Any], default_lang: str = "en")
     return segments
 
 
-async def _call_deepgram_nova3(api_key: str, audio_wav_bytes: bytes, language: str = "multi") -> dict[str, Any]:
+def _compress_wav_to_mp3_bytes(wav_bytes: bytes) -> tuple[bytes, str]:
+    """Compress 16 kHz mono WAV to 32 kbps MP3 (~8x smaller) for fast STT upload; fallback to WAV if unavailable."""
+    if len(wav_bytes) < 64_000:
+        return wav_bytes, "audio/wav"
+    ffmpeg_bin = shutil.which("ffmpeg")
+    if not ffmpeg_bin:
+        return wav_bytes, "audio/wav"
+    try:
+        res = subprocess.run(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "wav",
+                "-i",
+                "pipe:0",
+                "-c:a",
+                "libmp3lame",
+                "-ar",
+                "16000",
+                "-ac",
+                "1",
+                "-b:a",
+                "32k",
+                "-f",
+                "mp3",
+                "pipe:1",
+            ],
+            input=wav_bytes,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=60,
+        )
+        if res.returncode == 0 and len(res.stdout) > 512:
+            return res.stdout, "audio/mpeg"
+    except Exception:
+        pass
+    return wav_bytes, "audio/wav"
+
+
+async def _call_deepgram_nova3(
+    api_key: str,
+    audio_bytes: bytes,
+    language: str = "multi",
+    content_type: Optional[str] = None,
+) -> dict[str, Any]:
     params = {
         "model": "nova-3",
         "language": language,
@@ -437,22 +483,63 @@ async def _call_deepgram_nova3(api_key: str, audio_wav_bytes: bytes, language: s
         "smart_format": "true",
         "utt_split": "0.8",
     }
+    payload_bytes = audio_bytes
+    ctype = content_type
+    if ctype is None:
+        if audio_bytes[:4] == b"RIFF":
+            payload_bytes, ctype = _compress_wav_to_mp3_bytes(audio_bytes)
+        else:
+            ctype = "audio/mpeg"
     headers = {
         "Authorization": f"Token {api_key}",
-        "Content-Type": "audio/wav",
+        "Content-Type": ctype,
     }
-    try:
-        async with httpx.AsyncClient(timeout=180.0) as client:
-            resp = await client.post(DEEPGRAM_LISTEN_URL, params=params, headers=headers, content=audio_wav_bytes)
-    except httpx.TimeoutException as exc:
-        raise HTTPException(status_code=504, detail="Deepgram Nova-3 transcription timed out.") from exc
-    except httpx.RequestError as exc:
-        raise HTTPException(status_code=502, detail=f"Deepgram Nova-3 request failed: {type(exc).__name__}") from exc
+    resp: Optional[httpx.Response] = None
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        if attempt > 0:
+            await asyncio.sleep(0.8 * (2 ** (attempt - 1)))
+        try:
+            async with httpx.AsyncClient(timeout=180.0) as client:
+                resp = await client.post(DEEPGRAM_LISTEN_URL, params=params, headers=headers, content=payload_bytes)
+            if (resp.status_code in (408, 429) or resp.status_code >= 500) and attempt < 2:
+                continue
+            break
+        except httpx.TimeoutException as exc:
+            last_exc = exc
+            if attempt >= 2:
+                raise HTTPException(
+                    status_code=504,
+                    detail="Audio upload timed out while transcribing. Please retry — your prepared audio is saved.",
+                ) from exc
+        except (httpx.RemoteProtocolError, httpx.RequestError) as exc:
+            last_exc = exc
+            if attempt >= 2:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Transcription connection was interrupted. Please retry — your prepared audio is saved.",
+                ) from exc
+
+    if resp is None:
+        raise HTTPException(
+            status_code=502,
+            detail="Transcription could not be completed. Please retry — your prepared audio is saved.",
+        )
 
     if resp.status_code != 200:
+        print(f"[DUB_STT] error status={resp.status_code} body={resp.text[:300]}", flush=True)
+        if resp.status_code == 408:
+            raise HTTPException(
+                status_code=504,
+                detail="Audio upload timed out while transcribing. Please retry — your prepared audio is saved.",
+            )
+        if resp.status_code in (401, 403):
+            raise HTTPException(status_code=resp.status_code, detail="Speech API key was rejected. Please check Settings.")
+        if resp.status_code == 429:
+            raise HTTPException(status_code=429, detail="Transcription rate limit reached. Please wait a moment and retry.")
         raise HTTPException(
-            status_code=resp.status_code if resp.status_code in (400, 401, 403, 429) else 502,
-            detail=f"Deepgram Nova-3 STT failed ({resp.status_code}): {resp.text[:300]}",
+            status_code=502,
+            detail="Speech transcription service encountered an error. Please retry — your prepared audio is saved.",
         )
     return resp.json()
 
@@ -1246,6 +1333,41 @@ def fit_segment_audio_to_slot(
     return fitted_dur, applied_tempo, dub_rms_after, gain_db, distance_eq
 
 
+def trim_video_clip(src_video: Path, dst_video: Path, start_sec: float, end_sec: float) -> float:
+    """Trim source video to [start_sec, end_sec] cleanly before separation/STT/dubbing."""
+    ffmpeg_bin = _get_ffmpeg_bin()
+    dst_video.parent.mkdir(parents=True, exist_ok=True)
+    st = max(0.0, float(start_sec))
+    en = max(st + 0.5, float(end_sec))
+    _run_subprocess(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-ss",
+            f"{st:.3f}",
+            "-to",
+            f"{en:.3f}",
+            "-i",
+            str(src_video),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-c:a",
+            "aac",
+            "-ar",
+            "44100",
+            "-ac",
+            "2",
+            str(dst_video),
+        ],
+        "FFmpeg clip trim failed",
+    )
+    return video_service.probe_media_duration(dst_video) or (en - st)
+
+
 def build_final_dubbed_video(
     source_video: Path,
     segment_items: list[dict[str, Any]],
@@ -1255,6 +1377,7 @@ def build_final_dubbed_video(
     has_source_audio: bool = True,
     clip_ref_db: Optional[float] = None,
     no_vocals_wav: Optional[Path] = None,
+    subtitle_ass_path: Optional[Path] = None,
 ) -> float:
     """
     Zero-bleed Broadcast Mix Bus:
@@ -1323,6 +1446,23 @@ def build_final_dubbed_video(
     dur_str = f"{dur_val:.3f}"
     fade_out_filter = f",afade=t=out:st={max(0.0, dur_val - 0.05):.3f}:d=0.05" if dur_val > 0.25 else ""
     bg = max(0.0, min(0.25, float(bg_volume)))
+    video_codec_args: list[str]
+    if subtitle_ass_path is not None and subtitle_ass_path.is_file():
+        from app.services import subtitle_service
+
+        video_codec_args = [
+            "-vf",
+            subtitle_service.ffmpeg_ass_filter(subtitle_ass_path),
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+        ]
+    else:
+        video_codec_args = ["-c:v", "copy"]
+
     if no_vocals_wav is not None and no_vocals_wav.is_file() and bg > 0.0:
         mux_cmd = [
             ffmpeg_bin,
@@ -1346,8 +1486,7 @@ def build_final_dubbed_video(
             "0:v:0",
             "-map",
             "[aout]",
-            "-c:v",
-            "copy",
+            *video_codec_args,
             "-c:a",
             "aac",
             "-ar",
@@ -1377,8 +1516,7 @@ def build_final_dubbed_video(
             "0:v:0",
             "-map",
             "[aout]",
-            "-c:v",
-            "copy",
+            *video_codec_args,
             "-c:a",
             "aac",
             "-ar",

@@ -137,13 +137,40 @@ def separate_vocals_and_bgm(
     separator = None
     with tempfile.TemporaryDirectory(dir=str(vocals_out.parent)) as tmp_dir:
         try:
-            separator = Separator(
-                model_file_dir=str(models_dir),
-                output_dir=str(tmp_dir),
-                output_format="WAV",
-            )
-            separator.load_model(model_filename=model_filename)
-            output_files = separator.separate(str(source_44k_wav))
+            for batch_sz in (4, 1):
+                try:
+                    separator = Separator(
+                        model_file_dir=str(models_dir),
+                        output_dir=str(tmp_dir),
+                        output_format="WAV",
+                        mdx_params={
+                            "segment_size": 256,
+                            "overlap": 0.25,
+                            "batch_size": batch_sz,
+                            "hop_length": 1024,
+                            "enable_denoise": False,
+                        },
+                    )
+                    separator.load_model(model_filename=model_filename)
+                    output_files = separator.separate(str(source_44k_wav))
+                    break
+                except MemoryError:
+                    if separator is not None:
+                        del separator
+                        separator = None
+                    gc.collect()
+                    if batch_sz == 1:
+                        raise
+                except TypeError:
+                    # Fallback if installed audio-separator version lacks mdx_params kwarg
+                    separator = Separator(
+                        model_file_dir=str(models_dir),
+                        output_dir=str(tmp_dir),
+                        output_format="WAV",
+                    )
+                    separator.load_model(model_filename=model_filename)
+                    output_files = separator.separate(str(source_44k_wav))
+                    break
 
             found_vocals = None
             found_inst = None
@@ -178,6 +205,51 @@ def separate_vocals_and_bgm(
     return {
         "model": model_filename,
         "models_dir": str(models_dir),
+        "vocals_path": str(vocals_out),
+        "no_vocals_path": str(no_vocals_out),
+    }
+
+
+def fast_extract_vocal_and_ducked_bgm(
+    source_44k_wav: Path,
+    vocals_out: Path,
+    no_vocals_out: Path,
+) -> dict[str, str]:
+    """
+    Fast FFmpeg vocal/BGM split (~10x faster than CPU MDX-Net):
+    - vocals_out: bandpass-cleaned speech copy for STT & F0 analysis
+    - no_vocals_out: center-attenuated / side-channel BGM bed for fast dubbing
+    """
+    ffmpeg_bin = _get_ffmpeg_bin()
+    vocals_out.parent.mkdir(parents=True, exist_ok=True)
+    no_vocals_out.parent.mkdir(parents=True, exist_ok=True)
+
+    r_voc = subprocess.run(
+        [
+            ffmpeg_bin, "-y", "-i", str(source_44k_wav),
+            "-af", "highpass=f=100,lowpass=f=8000",
+            "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(vocals_out),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if r_voc.returncode != 0 or not vocals_out.is_file():
+        shutil.copy2(source_44k_wav, vocals_out)
+
+    r_bg = subprocess.run(
+        [
+            ffmpeg_bin, "-y", "-i", str(source_44k_wav),
+            "-af", "stereotools=mlev=0.12,equalizer=f=1200:t=q:w=1.2:g=-6",
+            "-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", str(no_vocals_out),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if r_bg.returncode != 0 or not no_vocals_out.is_file():
+        shutil.copy2(source_44k_wav, no_vocals_out)
+
+    return {
+        "model": "ffmpeg_fast_ducking",
         "vocals_path": str(vocals_out),
         "no_vocals_path": str(no_vocals_out),
     }

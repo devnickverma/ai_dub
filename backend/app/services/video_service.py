@@ -9,6 +9,7 @@ from typing import Optional
 
 from fastapi import HTTPException
 
+from app.services import subtitle_service
 from app.services.gemini_service import compute_wav_duration
 
 
@@ -53,6 +54,7 @@ def _build_page_clip_sync(
     clip_out_path: Path,
     work_dir: Path,
     silent_seconds: float = 2.0,
+    subtitle_text: Optional[str] = None,
 ) -> float:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -68,6 +70,17 @@ def _build_page_clip_sync(
         "pad=1280:720:(ow-iw)/2:(oh-ih)/2:color=#0b0f17,"
         "setsar=1,format=yuv420p"
     )
+    ass_path: Optional[Path] = None
+    fallback_dur = compute_wav_duration(wav_path.read_bytes()) if (wav_path and wav_path.is_file()) else silent_seconds
+    if subtitle_text and subtitle_text.strip():
+        cues = subtitle_service.build_proportional_cues(
+            [{"start_sec": 0.0, "end_sec": max(0.5, fallback_dur), "text": subtitle_text}],
+            max_chars_per_line=42,
+        )
+        if cues:
+            ass_path = work_dir / f"{clip_out_path.stem}_subs.ass"
+            subtitle_service.write_ass_file(cues, ass_path, play_res_x=1280, play_res_y=720)
+            vf = f"{vf},{subtitle_service.ffmpeg_ass_filter(ass_path)}"
 
     if wav_path and wav_path.is_file():
         cmd = [
@@ -102,7 +115,6 @@ def _build_page_clip_sync(
             "-shortest",
             str(clip_out_path),
         ]
-        fallback_dur = compute_wav_duration(wav_path.read_bytes())
     else:
         cmd = [
             ffmpeg,
@@ -144,6 +156,8 @@ def _build_page_clip_sync(
 
     t0 = time.perf_counter()
     code, out = _run_subprocess_sync(cmd)
+    if ass_path is not None:
+        ass_path.unlink(missing_ok=True)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     if code != 0 or not clip_out_path.is_file():
         raise HTTPException(status_code=500, detail=f"FFmpeg clip build failed: {out[-400:]}")
@@ -162,9 +176,10 @@ async def build_page_clip(
     clip_out_path: Path,
     work_dir: Path,
     silent_seconds: float = 2.0,
+    subtitle_text: Optional[str] = None,
 ) -> float:
     """Render a 1280x720 padded MP4 clip from a page JPEG + WAV (or silent fallback)."""
-    return await asyncio.to_thread(_build_page_clip_sync, page_jpeg, wav_path, clip_out_path, work_dir, silent_seconds)
+    return await asyncio.to_thread(_build_page_clip_sync, page_jpeg, wav_path, clip_out_path, work_dir, silent_seconds, subtitle_text)
 
 
 def _concat_page_clips_sync(clip_paths: list[Path], final_mp4_path: Path, work_dir: Path) -> float:

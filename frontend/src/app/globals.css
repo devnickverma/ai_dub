@@ -1,10 +1,10 @@
 @import "tailwindcss";
 
 :root {
-  --background: #0b0f17;
-  --foreground: #f1f5f9;
-  --surface: #111827;
-  --border-subtle: #1e293b;
+  --background: #030508;
+  --foreground: #f8fafc;
+  --surface: rgba(15, 23, 42, 0.55);
+  --border-subtle: rgba(255, 255, 255, 0.1);
 }
 
 @theme inline {
@@ -16,7 +16,17 @@
 }
 
 body {
-  background: var(--background);
+  background-color: var(--background);
+  background-image:
+    radial-gradient(ellipse 80% 50% at 50% -15%, rgba(30, 58, 138, 0.22), transparent),
+    radial-gradient(ellipse 60% 40% at 85% 100%, rgba(15, 23, 42, 0.45), transparent);
+  background-attachment: fixed;
   color: var(--foreground);
   font-family: var(--font-sans);
+}
+
+.glass-panel {
+  background: rgba(10, 14, 22, 0.68);
+  backdrop-filter: blur(18px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
 }

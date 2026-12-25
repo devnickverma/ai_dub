@@ -8,10 +8,31 @@ from pydantic import BaseModel, EmailStr
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_verified_user, is_verified_gmail, normalize_gmail
+from app.core.security import get_current_user, is_verified_gmail, normalize_gmail
 from app.models.entities import Project, ProjectShare, User
 
 router = APIRouter(prefix="/api/projects", tags=["projects"])
+
+
+def unique_project_title(db: Session, user_id: str, project_type: str, base_title: str) -> str:
+    """Return a unique project title for the user, appending (1), (2), ... if needed."""
+    clean = (base_title or "").strip()[:255] or "Untitled"
+    existing = {
+        row[0]
+        for row in db.query(Project.title)
+        .filter(Project.user_id == user_id, Project.type == project_type)
+        .all()
+        if row and row[0]
+    }
+    if clean not in existing:
+        return clean
+    idx = 1
+    while True:
+        suffix = f" ({idx})"
+        candidate = f"{clean[: 255 - len(suffix)]}{suffix}"
+        if candidate not in existing:
+            return candidate
+        idx += 1
 
 
 class ProjectShareRequest(BaseModel):
@@ -32,11 +53,8 @@ def share_project(
     project_id: str,
     req: ProjectShareRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> ProjectShareOut:
-    if not current_user.is_email_verified:
-        raise HTTPException(status_code=403, detail="Email OTP verification required before sharing.")
-
     recipient = normalize_gmail(req.recipient_email)
     if not is_verified_gmail(recipient):
         raise HTTPException(status_code=400, detail="Only @gmail.com recipient emails are allowed.")
@@ -85,7 +103,7 @@ def share_project(
 def list_project_shares(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> list[ProjectShareOut]:
     project = (
         db.query(Project)

@@ -1,5 +1,6 @@
 """Deepgram Flux TTS synthesis service with pause-marker validation, >2k-char chunking & WAV stitching."""
 
+import asyncio
 import io
 import re
 import time
@@ -100,8 +101,12 @@ def normalize_flux_pauses(text: str) -> str:
                 last_was_pause = True
                 kept_pauses += 1
         else:
-            out_tokens.append(tok)
-            last_was_pause = False
+            # Strip any non-pause curly braces (code blocks, JSON, math sets, malformed tags)
+            safe_text = tok.replace("{", " ").replace("}", " ")
+            safe_text = re.sub(r"\s+", " ", safe_text).strip()
+            if safe_text:
+                out_tokens.append(safe_text)
+                last_was_pause = False
 
     if out_tokens and _CANONICAL_PAUSE_RE.fullmatch(out_tokens[-1]):
         out_tokens.pop()
@@ -243,27 +248,63 @@ async def _synthesize_single_chunk(
         "Content-Type": "application/json",
     }
 
-    resp = await client.post(DEEPGRAM_FLUX_URL, params=params, headers=headers, json={"text": chunk_text})
+    last_exc: Optional[Exception] = None
+    resp: Optional[httpx.Response] = None
+    for attempt in range(3):
+        active_client = client
+        owns_client = False
+        if attempt > 0:
+            await asyncio.sleep(0.6 * (2 ** (attempt - 1)))
+            active_client = httpx.AsyncClient(timeout=60.0)
+            owns_client = True
+        try:
+            resp = await active_client.post(DEEPGRAM_FLUX_URL, params=params, headers=headers, json={"text": chunk_text})
+            if resp.status_code == 400 and "BREAK_SYNTAX_INVALID" in (resp.text or ""):
+                stripped_chunk = re.sub(r"\{[^{}]*\}", " ", chunk_text).replace("{", " ").replace("}", " ")
+                stripped_chunk = re.sub(r"\s+", " ", stripped_chunk).strip() or "..."
+                resp = await active_client.post(
+                    DEEPGRAM_FLUX_URL,
+                    params=params,
+                    headers=headers,
+                    json={"text": stripped_chunk},
+                )
+            if resp.status_code in (400, 422) and ("expressivity" in params or "container" in params):
+                fallback_params: dict[str, str | float | int] = {
+                    "model": voice_id,
+                    "speed": clamped_speed,
+                    "encoding": "linear16",
+                    "sample_rate": 24000,
+                }
+                resp = await active_client.post(
+                    DEEPGRAM_FLUX_URL,
+                    params=fallback_params,
+                    headers=headers,
+                    json={"text": chunk_text},
+                )
+            if (resp.status_code in (408, 429) or resp.status_code >= 500) and attempt < 2:
+                continue
+            break
+        except (httpx.RemoteProtocolError, httpx.TimeoutException, httpx.RequestError) as exc:
+            last_exc = exc
+            if attempt >= 2:
+                raise HTTPException(
+                    status_code=502,
+                    detail="Voice synthesis connection was interrupted. Please retry.",
+                ) from exc
+        finally:
+            if owns_client:
+                await active_client.aclose()
 
-    # Fallback retry if optional expressivity/container/normalize_volume params are rejected
-    if resp.status_code in (400, 422) and ("expressivity" in params or "container" in params):
-        fallback_params: dict[str, str | float | int] = {
-            "model": voice_id,
-            "speed": clamped_speed,
-            "encoding": "linear16",
-            "sample_rate": 24000,
-        }
-        resp = await client.post(
-            DEEPGRAM_FLUX_URL,
-            params=fallback_params,
-            headers=headers,
-            json={"text": chunk_text},
+    if resp is None:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Voice synthesis failed after retries ({type(last_exc).__name__ if last_exc else 'network error'}).",
         )
 
     if resp.status_code >= 400:
         body_text = (resp.text or "").strip()[:500]
         detail = f"HTTP {resp.status_code}: {body_text}" if body_text else f"HTTP {resp.status_code}"
-        raise HTTPException(status_code=502, detail=f"Deepgram Flux TTS failed ({detail})")
+        raise HTTPException(status_code=502, detail=f"Voice synthesis failed ({detail})")
 
     if not resp.content:
         raise HTTPException(status_code=502, detail="Deepgram Flux TTS returned empty audio.")

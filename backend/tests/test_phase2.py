@@ -21,13 +21,6 @@ os.environ["JWT_SECRET"] = "test-jwt-secret-phase2"
 from app.core.database import get_db  # noqa: E402
 from app.main import app
 
-def _verify_otp_from_register(client, reg_res):
-    data = reg_res if isinstance(reg_res, dict) else reg_res.json()
-    code = data.get("dev_otp")
-    assert code, f"Expected dev_otp in register response: {data}"
-    vr = client.post("/api/auth/verify-otp", json={"code": code})
-    assert vr.status_code == 200, vr.text
-    return vr
   # noqa: E402
 from app.models import Base, UsageLog, User, UserIntegration  # noqa: E402
 
@@ -72,7 +65,6 @@ def test_auth_lifecycle_and_byok_encryption(test_ctx):
         "/api/auth/register",
         json={"username": "alice", "email": "alice@gmail.com", "password": "password123"},
     )
-    _verify_otp_from_register(client, r1)
     assert r1.status_code == 200
     assert r1.json()["role"] == "owner"
     assert r1.json()["cloud_ai_ready"] is False
@@ -132,11 +124,10 @@ def test_auth_lifecycle_and_byok_encryption(test_ctx):
 
 def test_ssrf_guard_blocks_unsafe_urls(test_ctx):
     client, _ = test_ctx
-    _reg_res = client.post(
+    client.post(
         "/api/auth/register",
         json={"username": "bob", "email": "bob@gmail.com", "password": "password123"},
     )
-    _verify_otp_from_register(client, _reg_res)
 
     for bad_url in [
         "http://example.com",
@@ -155,12 +146,10 @@ def test_usage_isolation_per_user(test_ctx):
         "/api/auth/register",
         json={"username": "user1", "email": "u1@gmail.com", "password": "password123"},
     ).json()
-    _verify_otp_from_register(client, u1)
     u2 = client.post(
         "/api/auth/register",
         json={"username": "user2", "email": "u2@gmail.com", "password": "password123"},
     ).json()
-    _verify_otp_from_register(client, u2)
 
     db = SessionMaker()
     try:

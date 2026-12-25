@@ -51,16 +51,14 @@ def verify_password(password: str, password_hash: str) -> bool:
         return False
 
 
-def create_access_token(user: User, scope: str = "full") -> str:
+def create_access_token(user: User) -> str:
     now = datetime.now(timezone.utc)
-    ttl = timedelta(minutes=15) if scope == "otp_pending" else timedelta(hours=TOKEN_EXPIRE_HOURS)
     payload = {
         "sub": str(user.id),
         "username": user.username,
         "role": user.role,
-        "scope": scope,
         "iat": int(now.timestamp()),
-        "exp": int((now + ttl).timestamp()),
+        "exp": int((now + timedelta(hours=TOKEN_EXPIRE_HOURS)).timestamp()),
     }
     return jwt.encode(payload, _jwt_secret(), algorithm=JWT_ALGORITHM)
 
@@ -69,14 +67,14 @@ def decode_access_token(token: str) -> dict[str, Any]:
     return jwt.decode(token, _jwt_secret(), algorithms=[JWT_ALGORITHM])
 
 
-def set_session_cookie(response: Response, token: str, max_age: Optional[int] = None) -> None:
+def set_session_cookie(response: Response, token: str) -> None:
     response.set_cookie(
         key=COOKIE_NAME,
         value=token,
         httponly=True,
         samesite="lax",
         secure=settings.COOKIE_SECURE,
-        max_age=max_age if max_age is not None else TOKEN_EXPIRE_HOURS * 3600,
+        max_age=TOKEN_EXPIRE_HOURS * 3600,
         path="/",
     )
 
@@ -103,25 +101,4 @@ def get_current_user(request: Request, db: Session = Depends(get_db)) -> User:
     user = get_current_user_optional(request, db)
     if user is None:
         raise HTTPException(status_code=401, detail="Authentication required.")
-    return user
-
-
-def get_verified_user(request: Request, db: Session = Depends(get_db)) -> User:
-    """Require an authenticated full session AND completed Gmail OTP verification."""
-    token = request.cookies.get(COOKIE_NAME)
-    if not token:
-        raise HTTPException(status_code=401, detail="Authentication required.")
-    try:
-        payload = decode_access_token(token)
-        user_id = str(payload.get("sub", ""))
-        scope = str(payload.get("scope", "full"))
-    except Exception:
-        raise HTTPException(status_code=401, detail="Authentication required.")
-    if not user_id:
-        raise HTTPException(status_code=401, detail="Authentication required.")
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
-        raise HTTPException(status_code=401, detail="Authentication required.")
-    if scope != "full" or not user.is_email_verified:
-        raise HTTPException(status_code=403, detail="EMAIL_OTP_REQUIRED")
     return user

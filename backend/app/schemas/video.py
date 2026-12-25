@@ -6,13 +6,17 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 TargetLanguageOption = Literal["EN", "ZH", "JA", "ES", "AR"]
-DubTtsEngineOption = Literal["cloud_deepgram", "local_pocket_tts", "colab_indextts"]
+DubTtsEngineOption = Literal["cloud_deepgram", "colab_indextts"]
 
 
 class VideoProjectSummaryOut(BaseModel):
     id: str
     title: str
     status: str
+    description: Optional[str] = None
+    file_size_bytes: Optional[int] = None
+    target_language: str = "EN"
+    tts_engine: str = "cloud_deepgram"
     duration_sec: Optional[float] = None
     width: Optional[int] = None
     height: Optional[int] = None
@@ -20,6 +24,12 @@ class VideoProjectSummaryOut(BaseModel):
     has_audio: bool = True
     video_ready: bool = False
     segment_count: int = 0
+    queue_status: str = "idle"
+    queue_position: Optional[int] = None
+    progress_pct: int = 0
+    stage_label: Optional[str] = None
+    eta_seconds: Optional[int] = None
+    error: Optional[str] = None
     created_at: datetime
 
 
@@ -56,6 +66,10 @@ class GenerateDubRequest(BaseModel):
     tts_engine: DubTtsEngineOption = "cloud_deepgram"
     bg_volume: float = Field(default=0.12, ge=0.0, le=0.25)
     tone_brief: Optional[str] = Field(default=None, max_length=400)
+    include_subtitles: bool = True
+    clip_start_sec: Optional[float] = Field(default=None, ge=0.0)
+    clip_end_sec: Optional[float] = Field(default=None, gt=0.0)
+    fast_separation: Optional[bool] = None
     force_regenerate: bool = False
 
 
@@ -67,9 +81,12 @@ class RegenerateSegmentRequest(BaseModel):
 
 class VideoJobStatusOut(BaseModel):
     project_id: str
-    state: Literal["idle", "running", "completed", "failed"] = "idle"
+    state: Literal["idle", "running", "completed", "failed", "cancelled"] = "idle"
+    queue_status: str = "idle"
+    queue_position: Optional[int] = None
     stage: str = "idle"
     percent: int = 0
+    eta_seconds: Optional[int] = None
     current_step: int = 0
     total_steps: int = 0
     target_language: str = "EN"

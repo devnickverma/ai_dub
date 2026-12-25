@@ -610,6 +610,7 @@ async def prepare_page_narration(
     custom_brief: Optional[str] = None,
     is_double_spread: bool = False,
     detail_level: Literal["concise", "moderate", "descriptive"] = "moderate",
+    allow_auto_skip: bool = False,
 ) -> tuple[str, str, str, str, list[dict[str, str]]]:
     """
     Universal prompt engine for all document types via quota-aware async Gemini/Gemma fallback chain.
@@ -686,11 +687,12 @@ async def prepare_page_narration(
         "unless EXPLICITLY stated in the text/speech bubbles on THIS page or in Known grounded names! "
         "If people appear without confirmed names or relationships, describe them strictly as visible (e.g., \"two figures down by the house—one smiles and calls out, 'Oh, Tanjiro!'\" instead of \"his younger siblings\").\n"
     )
-    skip_rule = (
-        "If the user instruction asks to skip unnecessary info and move on, output a brief 1-line natural bridge instead of SKIP_PAGE."
-        if has_user_instruction
-        else "If this page is purely copyright/legal fine print, publisher addresses, ISBN/barcode, blank art, or pure credit/bibliography dump, reply with exactly: SKIP_PAGE"
-    )
+    if has_user_instruction:
+        skip_rule = "If the user instruction asks to skip unnecessary info and move on, output a brief 1-line natural bridge instead of SKIP_PAGE."
+    elif allow_auto_skip:
+        skip_rule = "If this page is purely copyright/legal fine print, publisher addresses, ISBN/barcode, blank art, or pure credit/bibliography dump, reply with exactly: SKIP_PAGE"
+    else:
+        skip_rule = "NEVER reply SKIP_PAGE. Narrate every page cleanly—including abstracts, tables, charts, diagrams, conclusions, and references—using the visible text or visual layout."
 
     if eff_type == "manga_comic":
         cover_rule = (
@@ -814,8 +816,13 @@ async def prepare_page_narration(
     cleaned = re.sub(r"^```[a-z]*\s*|\s*```$", "", text, flags=re.IGNORECASE | re.DOTALL).strip()
     upper = cleaned.upper()
     if upper in ("SKIP_PAGE", "[SKIP_PAGE]"):
-        return "", "warm, clear, engaging audiobook narrator", "skipped", model_used, attempts
+        if allow_auto_skip or has_user_instruction:
+            return "", "warm, clear, engaging audiobook narrator", "skipped", model_used, attempts
+        fallback_txt = clean_raw[:600] if clean_raw else "This page presents visual figures or reference details."
+        return fallback_txt, "warm, clear, engaging audiobook narrator", "script_ready", model_used, attempts
     if not cleaned or upper in ("NO_CONTENT", "[NO_CONTENT]", "NONE"):
+        if not allow_auto_skip and clean_raw:
+            return clean_raw[:600], "warm, clear, engaging audiobook narrator", "script_ready", model_used, attempts
         return "", "warm, clear, engaging audiobook narrator", "no_content", model_used, attempts
     return cleaned, "warm, clear, engaging audiobook narrator", "script_ready", model_used, attempts
 

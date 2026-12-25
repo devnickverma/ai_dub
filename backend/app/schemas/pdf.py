@@ -24,8 +24,16 @@ class PdfProjectSummaryOut(BaseModel):
     id: str
     title: str
     status: str
+    description: Optional[str] = None
+    file_size_bytes: Optional[int] = None
     page_count: int
     generated_pages_count: int
+    queue_status: str = "idle"
+    queue_position: Optional[int] = None
+    progress_pct: int = 0
+    stage_label: Optional[str] = None
+    eta_seconds: Optional[int] = None
+    error: Optional[str] = None
     created_at: datetime
 
 
@@ -131,6 +139,8 @@ class GenerateVideoRequest(BaseModel):
     doc_type: DocTypeOption = "auto"
     detail_level: DetailLevelOption = "moderate"
     skip_pages: Optional[str] = Field(default=None, max_length=255)
+    auto_skip_boilerplate: bool = False
+    include_subtitles: bool = True
     custom_brief: Optional[str] = Field(default=None, max_length=500)
     force_regenerate: bool = False
 
@@ -170,8 +180,11 @@ class PdfPageStatusOut(BaseModel):
 
 class PdfJobStatusOut(BaseModel):
     project_id: str
-    state: Literal["idle", "running", "completed", "failed"] = "idle"
+    state: Literal["idle", "running", "completed", "failed", "cancelled"] = "idle"
+    queue_status: str = "idle"
+    queue_position: Optional[int] = None
     stage: str = "idle"
+    eta_seconds: Optional[int] = None
     current_page: int = 0
     total_pages: int = 0
     start_page: int = 1

@@ -16,6 +16,8 @@ def create_db_engine(db_url: str | None = None):
     kwargs: dict[str, Any] = {"pool_pre_ping": True}
     if url.startswith("sqlite"):
         kwargs["connect_args"] = {"check_same_thread": False}
+    else:
+        kwargs["pool_recycle"] = 240
     return create_engine(url, **kwargs)
 
 

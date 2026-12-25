@@ -10,30 +10,9 @@ export interface UserOut {
   username: string;
   email: string;
   role: string;
-  is_email_verified: boolean;
-  requires_verification?: boolean;
-  email_verified_at?: string | null;
-  delivery_mode?: string | null;
-  dev_otp?: string | null;
   created_at: string;
   cloud_ai_ready: boolean;
   voice_cloning_ready: boolean;
-}
-
-export interface OtpRequestOut {
-  sent: boolean;
-  email: string;
-  expires_in_seconds: number;
-  delivery_mode?: string;
-  dev_otp?: string | null;
-}
-
-export interface ProjectShareOut {
-  id: string;
-  project_id: string;
-  recipient_email: string;
-  permission: "viewer" | "editor";
-  created_at: string;
 }
 
 export function isVerifiedGmail(email: string): boolean {
@@ -99,6 +78,21 @@ export interface VoiceOptionOut {
   trait: string;
 }
 
+export interface VoiceCatalogEntryOut {
+  id: string;
+  name: string;
+  gender: string;
+  tone: string;
+  sample_text: string;
+}
+
+export interface VoiceCatalogEngineOut {
+  id: string;
+  name: string;
+  tagline: string;
+  voices: VoiceCatalogEntryOut[];
+}
+
 export interface PdfVoicesOut {
   preferred_tts_provider: string;
   gemini_models: string[];
@@ -111,8 +105,16 @@ export interface PdfProjectSummaryOut {
   id: string;
   title: string;
   status: string;
+  description?: string | null;
+  file_size_bytes?: number | null;
   page_count: number;
   generated_pages_count: number;
+  queue_status?: string;
+  queue_position?: number | null;
+  progress_pct?: number;
+  stage_label?: string | null;
+  eta_seconds?: number | null;
+  error?: string | null;
   created_at: string;
 }
 
@@ -197,8 +199,11 @@ export type DetailLevelOption = "concise" | "moderate" | "descriptive";
 
 export interface PdfJobStatusOut {
   project_id: string;
-  state: "idle" | "running" | "completed" | "failed";
+  state: "idle" | "running" | "completed" | "failed" | "cancelled";
+  queue_status?: string;
+  queue_position?: number | null;
   stage: string;
+  eta_seconds?: number | null;
   current_page: number;
   total_pages: number;
   start_page: number;
@@ -223,14 +228,19 @@ export class ApiError extends Error {
 }
 
 async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  const res = await fetch(path, {
-    ...init,
-    credentials: "include",
-    headers: {
-      "Content-Type": "application/json",
-      ...(init.headers || {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(path, {
+      ...init,
+      credentials: "include",
+      headers: {
+        "Content-Type": "application/json",
+        ...(init.headers || {}),
+      },
+    });
+  } catch {
+    throw new ApiError(503, "Service is temporarily unavailable. Reconnecting...");
+  }
 
   if (!res.ok) {
     let detail = `Request failed (${res.status})`;
@@ -279,27 +289,6 @@ export const api = {
 
   getMe: () => request<UserOut>("/api/auth/me", { cache: "no-store" }),
 
-  requestOtp: (email?: string) =>
-    request<OtpRequestOut>("/api/auth/request-otp", {
-      method: "POST",
-      body: JSON.stringify(email ? { email } : {}),
-    }),
-
-  verifyOtp: (code: string) =>
-    request<UserOut>("/api/auth/verify-otp", {
-      method: "POST",
-      body: JSON.stringify({ code: code.trim() }),
-    }),
-
-  shareProject: (projectId: string, payload: { recipient_email: string; permission: "viewer" | "editor" }) =>
-    request<ProjectShareOut>(`/api/projects/${projectId}/share`, {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-
-  listProjectShares: (projectId: string) =>
-    request<ProjectShareOut[]>(`/api/projects/${projectId}/shares`, { cache: "no-store" }),
-
   getIntegrations: () => request<IntegrationStatusOut>("/api/integrations", { cache: "no-store" }),
 
   updateIntegrations: (payload: IntegrationUpdateRequest) =>
@@ -322,6 +311,10 @@ export const api = {
   getUsage: () => request<UsageSummaryOut>("/api/usage", { cache: "no-store" }),
 
   getPdfVoices: () => request<PdfVoicesOut>("/api/pdf/voices", { cache: "no-store" }),
+
+  getVoicesCatalog: () => request<{ engines: VoiceCatalogEngineOut[] }>("/api/voices/catalog", { cache: "no-store" }),
+
+  getVoiceDemoUrl: (engine: string, voiceId: string) => `/api/voices/demo/${encodeURIComponent(engine)}/${encodeURIComponent(voiceId)}`,
 
   listPdfProjects: () => request<PdfProjectSummaryOut[]>("/api/pdf/projects", { cache: "no-store" }),
 
@@ -426,6 +419,8 @@ export const api = {
       doc_type?: DocTypeOption;
       detail_level?: DetailLevelOption;
       skip_pages?: string;
+      auto_skip_boilerplate?: boolean;
+      include_subtitles?: boolean;
       custom_brief?: string;
       force_regenerate?: boolean;
     }
@@ -433,6 +428,11 @@ export const api = {
     request<PdfJobStatusOut>(`/api/pdf/projects/${projectId}/generate`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  cancelPdfJob: (projectId: string) =>
+    request<PdfJobStatusOut>(`/api/pdf/projects/${projectId}/cancel`, {
+      method: "POST",
     }),
 
   getPdfProjectStatus: (projectId: string) =>
@@ -505,12 +505,21 @@ export const api = {
       tts_engine: DubTtsEngineOption;
       bg_volume: number;
       tone_brief?: string;
+      include_subtitles?: boolean;
+      clip_start_sec?: number;
+      clip_end_sec?: number;
+      fast_separation?: boolean;
       force_regenerate?: boolean;
     }
   ) =>
     request<VideoJobStatusOut>(`/api/video/projects/${projectId}/generate`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  cancelVideoJob: (projectId: string) =>
+    request<VideoJobStatusOut>(`/api/video/projects/${projectId}/cancel`, {
+      method: "POST",
     }),
 
   getVideoStatus: (projectId: string) =>
@@ -549,6 +558,10 @@ export interface VideoProjectSummaryOut {
   id: string;
   title: string;
   status: string;
+  description?: string | null;
+  file_size_bytes?: number | null;
+  target_language?: string;
+  tts_engine?: string;
   duration_sec?: number | null;
   width?: number | null;
   height?: number | null;
@@ -556,6 +569,12 @@ export interface VideoProjectSummaryOut {
   has_audio: boolean;
   video_ready: boolean;
   segment_count: number;
+  queue_status?: string;
+  queue_position?: number | null;
+  progress_pct?: number;
+  stage_label?: string | null;
+  eta_seconds?: number | null;
+  error?: string | null;
   created_at: string;
 }
 
@@ -574,9 +593,12 @@ export interface VideoSegmentOut {
 
 export interface VideoJobStatusOut {
   project_id: string;
-  state: "idle" | "running" | "completed" | "failed";
+  state: "idle" | "running" | "completed" | "failed" | "cancelled";
+  queue_status?: string;
+  queue_position?: number | null;
   stage: string;
   percent: number;
+  eta_seconds?: number | null;
   current_step: number;
   total_steps: number;
   target_language: TargetLanguageOption;

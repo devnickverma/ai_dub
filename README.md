@@ -1,91 +1,122 @@
 # AI Audio & Video Dubbing Studio
 
-A multi-user, **Bring-Your-Own-Key (BYOK)** AI Audio SaaS combining **Cloud AI Video Dubbing** and a **Split-Screen PDF Narration Reader** — running in the cloud with zero GPU setup required, plus an optional self-hosted **Google Colab `IndexTTS-2.5` GPU worker** for zero-shot character voice cloning.
-
-### Current Status
-- [x] **Phase 1:** SaaS architecture blueprint, 6-table Neon Postgres ER diagram & documentation
-- [x] **Phase 2:** FastAPI backend, Alembic migrations, email/password JWT auth, AES-256-GCM BYOK vault & SSRF guard
-- [x] **Phase 3:** Next.js 16 (App Router) + Tailwind CSS v4 frontend, auth flow, gating & BYOK Vault UI
-- [ ] **Phase 4:** Cloud PDF Narration Reader (`PDF.js` + lazy `PyMuPDF` + Gemini cleanup + next-page prefetch)
-- [ ] **Phase 5:** Cloud Video Dubbing Studio (`Deepgram nova-3` + Gemini adaptation + emotional TTS + FFmpeg mux)
-- [ ] **Phase 6:** Standalone 2-cell Colab `IndexTTS-2.5` GPU worker (`colab-worker/`)
+A multi-user, Bring-Your-Own-Key (BYOK) **AI Audio & Video Dubbing Studio** built with **Next.js**, **FastAPI**, **SQLAlchemy**, and **Neon Postgres / SQLite**, designed around a monochrome and slate-blue glassmorphic workspace.
 
 ---
 
-## Repository Structure
+## Core Features
+
+### 1. Direct Authentication & Encrypted BYOK Vault
+- **Custom Email & Password Auth (`/login`, `/register`):** Register and sign in directly with `HttpOnly` JWT session cookies (`bcrypt` password hashing, Confirm Password validation, password visibility toggles, and live password strength indicator).
+- **AES-256-GCM BYOK Key Vault (`/settings`):** Encrypts your Gemini and Deepgram API keys at rest on the backend and never exposes plaintext keys back to the browser.
+- **Usage Telemetry (`/usage`):** Tracks API requests, character/duration volume, and success/failure logs per provider.
+
+### 2. Unified Project Library & Background Queue (`/library`)
+- **Single-Concurrency FIFO Queue:** Coordinates PDF narration and video dubbing jobs cleanly without resource contention.
+- **Live Progress & Controls:** Displays `Pending (Queue #N)`, real-time progress bars, 1-second ETA countdowns, `Stop Generation` / `Cancel`, status & type filters (`All`, `Active / Pending`, `Completed`, `Stopped / Failed`), upload timestamps, and a **Confirm Delete** modal.
+
+### 3. PDF Video Narration Studio (`/studio/pdf`)
+- **Zero-Skip Default Narration:** Converts books, reports, notes, and manga/comic scans into narrated `1280x720` MP4 videos.
+- **Pipelined Page-by-Page Execution:** Streams pages through `Stage 1 (Gemini Vision/Text Script) -> Stage 2 (Deepgram Flux TTS) -> Stage 3 (FFmpeg Clip Build)` via `asyncio.Queue` with short-lived DB sessions.
+- **Optional 2-Line Synced Subtitles:** Burns clean 2-line ASS captions directly into the rendered MP4 without duplicate browser overlays.
+- **Clean Studio Workflow:** Displays only draft/ungenerated PDFs as single-column timestamped rows (completed outputs live in `/library`), with automatic duplicate upload renaming (`part_01 (1)`, `part_01 (2)`).
+- **Line-by-Line Editor (`/studio/pdf/[projectId]/edit`):** Edit scripts per page and rebuild the final MP4.
+
+### 4. Video Dubbing Studio (`/studio/video`)
+- **Deepgram & Colab GPU Engines:** Choose **Deepgram** (English neural voices with fast vocal ducking) or **Colab GPU** (`IndexTTS-2.5` for multilingual voice cloning in `EN`, `ZH`, `JA`, `ES`, `AR`).
+- **Custom Time-Frame Trimming:** Select **Full Video** or **Custom Time Frame** using native numeric `Min : Sec` spin-box inputs to dub an exact slice.
+- **Voice & Engine Showcase:** Preview curated Deepgram voices directly inside the studio via cached audio demos (`/api/voices/catalog`, `/api/voices/demo/...`).
+- **Optional 2-Line Subtitles & Segment Editor (`/studio/video/[projectId]/edit`):** Burn 2-line ASS captions into the dubbed MP4 and tweak individual diarized speaker segments.
+
+### 5. Optional Google Colab GPU Worker (`ai_dub_launcher.ipynb`)
+- **Synced 2-Cell Colab Flow:** Use [ai_dub_launcher.ipynb](ai_dub_launcher.ipynb) or the in-app **Google Colab GPU Setup** modal (`Copy Cell 1`, `Copy Cell 2`, `Download .ipynb`).
+- **Zero Google Drive Dependency:** Cell 1 verifies the T4 GPU, installs `uv` + `index-tts` + `cloudflared`, and downloads checkpoints. Cell 2 embeds `worker_server.py`, waits up to 600s for cold model loading, starts a Cloudflare Quick Tunnel, and verifies `200 OK` before printing your URL and token for `/settings`.
+
+---
+
+## Screenshots
+
+### Landing, Login & Registration
+| Landing Page | Login | Register |
+| :---: | :---: | :---: |
+| ![Landing](docs/screenshots/01-landing.png) | ![Login](docs/screenshots/02-login.png) | ![Register](docs/screenshots/03-register.png) |
+
+### Workspace, Library & Studios
+| Dashboard | Project Library & Queue |
+| :---: | :---: |
+| ![Dashboard](docs/screenshots/04-dashboard.png) | ![Library](docs/screenshots/05-library.png) |
+
+| PDF Narration Studio | Video Dubbing Studio |
+| :---: | :---: |
+| ![PDF Studio](docs/screenshots/06-pdf-studio.png) | ![Video Studio](docs/screenshots/07-video-studio.png) |
+
+| API Keys & Colab Setup |
+| :---: |
+| ![Settings](docs/screenshots/08-settings.png) |
+
+---
+
+## Architecture Overview
 
 ```text
 ai_dub/
-├── backend/         # FastAPI API, SQLAlchemy 2.0 ORM, Alembic migrations, AES-256-GCM BYOK vault & tests
-├── frontend/        # Next.js 16 (App Router, TypeScript) + Tailwind CSS v4 SaaS UI & /api proxy
-├── colab-worker/    # Placeholder for standalone 2-cell Colab IndexTTS-2.5 GPU worker (Phase 6)
-├── docs/            # Architecture blueprint, Mermaid ER diagram, BYOK flow & API contracts
-├── legacy-v2/       # Archived v2 Colab-only prototype (pipeline/, web/, launcher, screenshots)
-└── README.md        # Project overview, stack, security model & local quick start
+├── backend/                  # FastAPI + SQLAlchemy 2.0 + Alembic API
+│   ├── app/
+│   │   ├── api/              # auth, health, integrations, pdf, projects, usage, video, voices
+│   │   ├── core/             # config, database (pool_pre_ping + pool_recycle), crypto, security, ssrf
+│   │   ├── models/           # SQLAlchemy ORM entities
+│   │   ├── schemas/          # Pydantic request/response schemas
+│   │   └── services/         # gemini, deepgram, colab_worker, dubbing, separation, subtitle, video, job_queue
+│   └── tests/                # Pytest suite
+├── frontend/                 # Next.js (App Router, TypeScript) + Tailwind CSS v4
+│   └── src/
+│       ├── app/              # /, /login, /register, /dashboard, /library, /studio/*, /settings, /usage
+│       └── components/       # AppShell, AuthProvider, ColabSetupActions, ConfirmDeleteModal, PdfCanvasViewer
+├── colab-worker/             # Self-contained FastAPI IndexTTS-2.5 worker + synced 2-cell notebook
+├── ai_dub_launcher.ipynb     # Root 2-cell Google Colab T4 GPU launcher
+└── docs/screenshots/         # Current UI captures
 ```
 
 ---
 
-## Tech Stack
+## Local Setup
 
-| Layer | Technology |
-| :--- | :--- |
-| **Frontend** | Next.js 16 (App Router, TypeScript), Tailwind CSS v4, `PDF.js` *(Phase 4)* |
-| **Backend** | FastAPI (Python 3.10+), SQLAlchemy 2.0, Alembic, `PyMuPDF` + `FFmpeg` *(Phase 4/5)* |
-| **Database** | Neon Serverless Postgres (single direct `DATABASE_URL`) & Neon Object Storage |
-| **Primary TTS (Default)** | `Gemini 3.8 Flash TTS` (`speech_metadata.style` + inline `<short pause>` / vocal cues) |
-| **STT & Expressive TTS** | `Deepgram nova-3` (STT/diarization) & `Deepgram Flux TTS` (`expressivity` dial `-2` to `+2`) |
-| **Optional GPU Worker** | Self-hosted Google Colab `IndexTTS-2.5` endpoint (HTTPS + bearer token) |
-
----
-
-## Security & Authentication Summary
-
-- **Custom Email/Password Auth:** Signup, login, and logout backed by Neon Postgres (`bcrypt` password hashing + HTTP-only `SameSite=lax` JWT cookies). *No Google Sign-In or Google Drive integration in v1.*
-- **AES-256-GCM Key Vault:** User `gemini_api_key`, `deepgram_api_key`, and `indextts_token` values are encrypted at rest using a server-side `MASTER_ENCRYPTION_KEY` and decrypted strictly in memory per request.
-- **Write-Only Masked UI:** Endpoints return only masked hints (e.g. `••••9a2f`); plaintext keys are never stored in `localStorage` or `sessionStorage`.
-- **SSRF Guard:** Custom Colab worker URLs require `https://` and block loopback, private, and link-local IP ranges.
-
----
-
-## Quick Start (Local Development)
+### Prerequisites
+- Python 3.10+
+- Node.js 20+
+- `ffmpeg` and `ffprobe` on `PATH`
 
 ### 1. Backend (`backend/`)
-Copy `backend/.env.example` to `backend/.env` and fill in your Neon direct `DATABASE_URL`, `JWT_SECRET`, and `MASTER_ENCRYPTION_KEY`, then run:
-
 ```bash
 cd backend
-python -m pip install -r requirements.txt
-python -m alembic upgrade head
-python -m uvicorn app.main:app --reload --port 8000
+cp .env.example .env
+pip install -r requirements.txt
+alembic upgrade head
+uvicorn app.main:app --reload --port 8000
 ```
 
 ### 2. Frontend (`frontend/`)
-Copy `frontend/.env.example` to `frontend/.env.local` (defaults to `http://127.0.0.1:8000`), then run:
-
 ```bash
 cd frontend
+cp .env.example .env.local
 npm install
 npm run dev
 ```
 
-Open [http://localhost:3000](http://localhost:3000).
+Open `http://localhost:3000` in your browser.
 
 ---
 
-## Architecture & Database
+## Verification & Testing
 
-See **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)** for the full BYOK request flow diagram, 6-table Neon Postgres Mermaid ER diagram (`users`, `user_integrations`, `projects`, `script_segments`, `pdf_pages`, `usage_logs`), and API contract table.
+Run the backend test suite:
+```bash
+pytest backend/tests -q
+```
 
----
-
-<details>
-<summary>Legacy v2 Colab Prototype Archive (legacy-v2/)</summary>
-
-The original Colab-only v2 prototype is archived in [`legacy-v2/`](legacy-v2/README.md).
-
-![Studio Dashboard](legacy-v2/screenshots/studio-dashboard.png)
-
-![Live Pipeline Logs & Timings](legacy-v2/screenshots/studio-pipeline-logs.png)
-
-</details>
+Run the frontend typecheck and production build:
+```bash
+cd frontend
+npx tsc --noEmit
+npm run build
+```

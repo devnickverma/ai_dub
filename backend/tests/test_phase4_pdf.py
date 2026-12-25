@@ -25,13 +25,6 @@ from app.core.config import settings  # noqa: E402
 from app.core.database import get_db  # noqa: E402
 from app.main import app
 
-def _verify_otp_from_register(client, reg_res):
-    data = reg_res if isinstance(reg_res, dict) else reg_res.json()
-    code = data.get("dev_otp")
-    assert code, f"Expected dev_otp in register response: {data}"
-    vr = client.post("/api/auth/verify-otp", json={"code": code})
-    assert vr.status_code == 200, vr.text
-    return vr
   # noqa: E402
 from app.models import Base, UsageLog  # noqa: E402
 from app.services import deepgram_service, gemini_service  # noqa: E402
@@ -96,7 +89,6 @@ def test_pdf_lifecycle_caching_and_isolation(pdf_ctx, monkeypatch):
         "/api/auth/register",
         json={"username": "reader_a", "email": "reader_a@gmail.com", "password": "password123"},
     )
-    _verify_otp_from_register(client, r_reg)
     assert r_reg.status_code == 200
 
     # 2. Reject non-PDF upload
@@ -236,11 +228,10 @@ def test_pdf_lifecycle_caching_and_isolation(pdf_ctx, monkeypatch):
 
     # 8. User B isolation -> 404
     client.post("/api/auth/logout")
-    _reg_res = client.post(
+    client.post(
         "/api/auth/register",
         json={"username": "reader_b", "email": "reader_b@gmail.com", "password": "password123"},
     )
-    _verify_otp_from_register(client, _reg_res)
     r_iso = client.get(f"/api/pdf/projects/{project_id}")
     assert r_iso.status_code == 404
 
@@ -255,11 +246,10 @@ def test_pdf_lifecycle_caching_and_isolation(pdf_ctx, monkeypatch):
 
 def test_narration_modes_image_detection_and_wav_repair(pdf_ctx, monkeypatch):
     client, _, _ = pdf_ctx
-    _reg_res = client.post(
+    client.post(
         "/api/auth/register",
         json={"username": "modes_user", "email": "modes@gmail.com", "password": "password123"},
     )
-    _verify_otp_from_register(client, _reg_res)
     client.put("/api/integrations", json={"gemini_api_key": "AIzaFakeKey1234", "deepgram_api_key": "dg_fake_1234"})
 
     # PDF with page 1 = image/blank (<25 chars), page 2 = normal text
@@ -364,11 +354,10 @@ def test_fallback_chain_cooldown_auth_and_jpeg_compression(pdf_ctx, monkeypatch,
     client, _, _ = pdf_ctx
     gemini_service.clear_model_cooldowns()
 
-    _reg_res = client.post(
+    client.post(
         "/api/auth/register",
         json={"username": "fb_user", "email": "fb@gmail.com", "password": "password123"},
     )
-    _verify_otp_from_register(client, _reg_res)
     client.put("/api/integrations", json={"gemini_api_key": "AIzaFallbackKey1234", "deepgram_api_key": "dg_fake_1234"})
 
     # Large 2000x3000 page -> render_page_jpeg must compress to <= 1280px long side JPEG
@@ -454,11 +443,10 @@ def test_timeout_logging_deepgram_chunking_and_video_pipeline(pdf_ctx, monkeypat
     client, _, _ = pdf_ctx
     gemini_service.clear_model_cooldowns()
 
-    _reg_res = client.post(
+    client.post(
         "/api/auth/register",
         json={"username": "vid_user", "email": "vid@gmail.com", "password": "password123"},
     )
-    _verify_otp_from_register(client, _reg_res)
     client.put("/api/integrations", json={"gemini_api_key": "AIzaVidKey1234", "deepgram_api_key": "dg_vid_1234"})
 
     # 1. TimeoutError produces non-empty error reason & falls back to gemma-4-26b-a4b-it
@@ -615,11 +603,10 @@ def test_three_stage_parallel_order_partial_failure_and_sdk_config(pdf_ctx, monk
 
     client, _, _ = pdf_ctx
     gemini_service.clear_model_cooldowns()
-    _reg_res = client.post(
+    client.post(
         "/api/auth/register",
         json={"username": "stage_user", "email": "stage@gmail.com", "password": "password123"},
     )
-    _verify_otp_from_register(client, _reg_res)
     client.put("/api/integrations", json={"gemini_api_key": "AIzaStageKey1234", "deepgram_api_key": "dg_stage_1234"})
 
     # 3-page PDF: page 1 & 3 have text, page 2 is blank/image (<25 chars) and will fail all readers
@@ -657,10 +644,10 @@ def test_three_stage_parallel_order_partial_failure_and_sdk_config(pdf_ctx, monk
 
     orig_build = video_service.build_page_clip
 
-    async def wrapped_build(page_jpeg, wav_path, clip_out_path, work_dir, silent_seconds=2.0):
+    async def wrapped_build(page_jpeg, wav_path, clip_out_path, work_dir, silent_seconds=2.0, **kwargs):
         pno = int(clip_out_path.stem.split("_")[1])
         events.append(("s3_start", pno))
-        res = await orig_build(page_jpeg, wav_path, clip_out_path, work_dir, silent_seconds=silent_seconds)
+        res = await orig_build(page_jpeg, wav_path, clip_out_path, work_dir, silent_seconds=silent_seconds, **kwargs)
         events.append(("s3_end", pno))
         return res
 
@@ -684,12 +671,14 @@ def test_three_stage_parallel_order_partial_failure_and_sdk_config(pdf_ctx, monk
     assert st_data is not None and st_data["state"] == "completed"
     assert st_data["video_ready"] is True
 
-    # Verify strict stage barriers: max(s1_end/fail) < min(s2_start) and max(s2_end) < min(s3_start)
-    s1_indices = [i for i, (ev, _) in enumerate(events) if ev.startswith("s1_")]
-    s2_indices = [i for i, (ev, _) in enumerate(events) if ev.startswith("s2_")]
-    s3_indices = [i for i, (ev, _) in enumerate(events) if ev.startswith("s3_")]
-    assert max(s1_indices) < min(s2_indices)
-    assert max(s2_indices) < min(s3_indices)
+    # Verify per-page pipeline ordering: s1_end(p) < s2_start(p) < s2_end(p) < s3_start(p)
+    for pno in (1, 3):
+        idx_s1_end = events.index(("s1_end", pno))
+        idx_s2_start = events.index(("s2_start", pno))
+        idx_s2_end = events.index(("s2_end", pno))
+        idx_s3_start = events.index(("s3_start", pno))
+        assert idx_s1_end < idx_s2_start
+        assert idx_s2_end < idx_s3_start
 
     # Verify concurrency within Stage 1 & Stage 2 (at least two starts before first end)
     s1_first_end = next(i for i, (ev, _) in enumerate(events) if ev in ("s1_end", "s1_fail"))
@@ -771,11 +760,10 @@ def test_deepgram_pause_validator_and_true_skip_concat(pdf_ctx, monkeypatch):
     # 2. SKIP_PAGE exclusion from final.mp4 concat + page_number=3 passed on /regenerate
     client, _, _ = pdf_ctx
     gemini_service.clear_model_cooldowns()
-    _reg_res = client.post(
+    client.post(
         "/api/auth/register",
         json={"username": "skip_user", "email": "skip@gmail.com", "password": "password123"},
     )
-    _verify_otp_from_register(client, _reg_res)
     client.put("/api/integrations", json={"gemini_api_key": "AIzaSkipKey1234", "deepgram_api_key": "dg_skip_1234"})
 
     doc = pymupdf.open()
@@ -809,7 +797,7 @@ def test_deepgram_pause_validator_and_true_skip_concat(pdf_ctx, monkeypatch):
 
     r_gen = client.post(
         f"/api/pdf/projects/{pid}/generate",
-        json={"start_page": 1, "end_page": 5, "doc_type": "manga_comic", "force_regenerate": True},
+        json={"start_page": 1, "end_page": 5, "doc_type": "manga_comic", "auto_skip_boilerplate": True, "force_regenerate": True},
     )
     assert r_gen.status_code == 202
 
@@ -919,7 +907,6 @@ def test_stage0_doc_profiler_universal_prompts_and_guards(pdf_ctx, monkeypatch):
         "/api/auth/register",
         json={"username": "prof_user", "email": "prof@gmail.com", "password": "password123"},
     )
-    _verify_otp_from_register(client, r_reg)
     uid = r_reg.json()["id"]
     client.put("/api/integrations", json={"gemini_api_key": "AIzaProfKey1234", "deepgram_api_key": "dg_prof_1234"})
 

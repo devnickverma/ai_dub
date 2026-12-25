@@ -1,5 +1,8 @@
 """Client for optional user-supplied Google Colab IndexTTS-2.5 GPU Worker."""
 
+import asyncio
+import shutil
+import subprocess
 from typing import Any, Optional
 
 import httpx
@@ -9,6 +12,25 @@ from app.core.ssrf import validate_worker_url
 from app.services.gemini_service import ensure_wav_bytes
 
 SUPPORTED_INDEXTTS_LANGS = {"EN", "ZH", "JA", "ES", "AR"}
+
+
+def _normalize_ref_wav_24k_mono(wav_bytes: bytes) -> bytes:
+    """Normalize speaker reference WAV to clean 24 kHz mono PCM WAV before uploading to Colab."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg or not wav_bytes:
+        return wav_bytes
+    try:
+        res = subprocess.run(
+            [ffmpeg, "-y", "-i", "pipe:0", "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", "-f", "wav", "pipe:1"],
+            input=wav_bytes,
+            capture_output=True,
+            timeout=15,
+        )
+        if res.returncode == 0 and len(res.stdout) > 1000:
+            return res.stdout
+    except Exception:
+        pass
+    return wav_bytes
 
 
 async def check_worker_health(worker_url: str, worker_token: str) -> dict[str, Any]:
@@ -60,7 +82,7 @@ async def synthesize_indextts(
     emo_alpha: float = 0.6,
     duration_factor: float = 1.0,
 ) -> tuple[bytes, float]:
-    """Synthesize speech via user's Colab IndexTTS-2.5 worker and return (wav_bytes, duration_sec)."""
+    """Synthesize speech via user's Colab IndexTTS-2.5 worker with retries and WAV normalization."""
     safe_url = validate_worker_url(worker_url)
     token = (worker_token or "").strip()
     if not token:
@@ -83,30 +105,73 @@ async def synthesize_indextts(
         "emo_alpha": str(max(0.0, min(1.0, float(emo_alpha)))),
         "duration_factor": str(max(0.7, min(1.4, float(duration_factor)))),
     }
-    files = None
-    if speaker_wav_bytes:
-        files = {"speaker_wav": ("ref.wav", speaker_wav_bytes, "audio/wav")}
 
-    try:
-        async with httpx.AsyncClient(timeout=90.0) as client:
-            resp = await client.post(
-                f"{safe_url.rstrip('/')}/synthesize",
-                headers={"Authorization": f"Bearer {token}"},
-                data=form_data,
-                files=files,
+    norm_ref = await asyncio.to_thread(_normalize_ref_wav_24k_mono, speaker_wav_bytes) if speaker_wav_bytes else None
+
+    resp: Optional[httpx.Response] = None
+    last_exc: Optional[Exception] = None
+    for attempt in range(3):
+        if attempt > 0:
+            await asyncio.sleep(1.0 * (2 ** (attempt - 1)))
+        files = {"speaker_wav": ("ref.wav", norm_ref, "audio/wav")} if norm_ref else None
+        try:
+            async with httpx.AsyncClient(timeout=90.0) as client:
+                resp = await client.post(
+                    f"{safe_url.rstrip('/')}/synthesize",
+                    headers={"Authorization": f"Bearer {token}"},
+                    data=form_data,
+                    files=files,
+                )
+            if resp.status_code in (502, 503, 504) and attempt < 2:
+                print(
+                    f"[COLAB_WORKER] /synthesize transient HTTP {resp.status_code} (attempt {attempt + 1}/3): {resp.text[:250]}",
+                    flush=True,
+                )
+                continue
+            break
+        except (httpx.TimeoutException, httpx.RequestError) as exc:
+            last_exc = exc
+            print(
+                f"[COLAB_WORKER] /synthesize {type(exc).__name__} (attempt {attempt + 1}/3): {exc}",
+                flush=True,
             )
-    except httpx.TimeoutException as exc:
-        raise HTTPException(status_code=504, detail="Colab IndexTTS-2.5 synthesis timed out after 90s.") from exc
-    except httpx.RequestError as exc:
+            if attempt < 2:
+                continue
+            if isinstance(exc, httpx.TimeoutException):
+                raise HTTPException(
+                    status_code=504,
+                    detail="Colab GPU worker synthesis timed out after 90s.",
+                ) from exc
+            raise HTTPException(
+                status_code=502,
+                detail="Colab GPU tunnel is unreachable or disconnected. Reconnect in Settings or switch to Deepgram.",
+            ) from exc
+
+    if resp is None:
         raise HTTPException(
             status_code=502,
-            detail="Colab GPU worker disconnected or unreachable. Reconnect in Settings or switch to Cloud Deepgram.",
-        ) from exc
+            detail=f"Colab GPU tunnel failed ({type(last_exc).__name__ if last_exc else 'unknown'}).",
+        )
 
     if resp.status_code != 200:
+        err_text = resp.text[:350]
+        try:
+            err_json = resp.json()
+            if isinstance(err_json, dict) and err_json.get("detail"):
+                err_text = str(err_json["detail"])[:350]
+        except Exception:
+            pass
+        print(f"[COLAB_WORKER] /synthesize failed HTTP {resp.status_code}: {err_text}", flush=True)
+        if resp.status_code in (401, 403):
+            raise HTTPException(status_code=resp.status_code, detail="Colab worker rejected the bearer token. Check Settings.")
+        if resp.status_code in (502, 503, 504):
+            raise HTTPException(
+                status_code=502,
+                detail=f"Colab GPU tunnel returned HTTP {resp.status_code}: {err_text}",
+            )
         raise HTTPException(
             status_code=502,
-            detail=f"Colab IndexTTS-2.5 returned HTTP {resp.status_code}: {resp.text[:250]}",
+            detail=f"Colab GPU worker synthesis failed (HTTP {resp.status_code}): {err_text}",
         )
 
     return ensure_wav_bytes(resp.content)

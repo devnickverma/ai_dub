@@ -5,7 +5,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.core.database import get_db
-from app.core.security import get_verified_user
+from app.core.security import get_current_user
 from app.models.entities import UsageLog, User
 from app.schemas.projects import ProviderAggregateOut, UsageLogOut, UsageSummaryOut
 
@@ -15,7 +15,7 @@ router = APIRouter(prefix="/api/usage", tags=["usage"])
 @router.get("", response_model=UsageSummaryOut)
 def get_usage(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> UsageSummaryOut:
     logs = (
         db.query(UsageLog)

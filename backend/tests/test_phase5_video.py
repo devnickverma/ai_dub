@@ -20,14 +20,6 @@ from sqlalchemy.pool import StaticPool
 from app.core.database import get_db
 from app.main import app
 
-def _verify_otp_from_register(client, reg_res):
-    data = reg_res if isinstance(reg_res, dict) else reg_res.json()
-    code = data.get("dev_otp")
-    assert code, f"Expected dev_otp in register response: {data}"
-    vr = client.post("/api/auth/verify-otp", json={"code": code})
-    assert vr.status_code == 200, vr.text
-    return vr
-
 from app.models.entities import Base
 from app.services import colab_worker_service, deepgram_service, dubbing_service, gemini_service, pocket_tts_service, separation_service, storage_service, video_service
 
@@ -174,8 +166,7 @@ def test_video_dubbing_lifecycle_and_worker_notebook(vid_ctx, tmp_path, monkeypa
     nb_src = "".join("".join(c["source"]) for c in nb["cells"])
     assert "IndexTTS" in nb_src and "cloudflared" in nb_src
 
-    _reg_res = client.post("/api/auth/register", json={"username": "vid_u", "email": "vid@gmail.com", "password": "password123"})
-    _verify_otp_from_register(client, _reg_res)
+    client.post("/api/auth/register", json={"username": "vid_u", "email": "vid@gmail.com", "password": "password123"})
     client.put("/api/integrations", json={"gemini_api_key": "AIzaFakeKey1234", "deepgram_api_key": "dg_fake_1234"})
 
     mp4_bytes = _make_test_mp4(tmp_path)
@@ -638,11 +629,6 @@ def test_milestone2_duration_lock_age_gender_casting_and_ref_cap(tmp_path, monke
     assert 0 in refs and refs[0].is_file()
     ref_dur = video_service.probe_media_duration(refs[0])
     assert ref_dur is not None and 3.4 <= ref_dur <= 5.1
-
-    # 4. Pocket TTS availability check never crashes when package/weights are absent
-    pt = pocket_tts_service.check_pocket_tts_availability()
-    assert isinstance(pt["available"], bool)
-    assert "models_dir" in pt
 
 
 def test_milestone3_short_line_retention_and_qa_verifier(tmp_path):

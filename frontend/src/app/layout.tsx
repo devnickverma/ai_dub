@@ -16,7 +16,7 @@ const jetbrainsMono = JetBrains_Mono({
 export const metadata: Metadata = {
   title: "AI Audio & Video Dubbing Studio",
   description:
-    "Multi-user BYOK AI Video Dubbing & Split-Screen PDF Narration Studio powered by Gemini, Deepgram, and optional Colab IndexTTS-2.5.",
+    "AI Video Dubbing & Split-Screen PDF Narration Studio with multi-speaker voices and instant playback.",
 };
 
 export default function RootLayout({

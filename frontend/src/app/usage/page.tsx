@@ -29,11 +29,15 @@ export default function UsagePage() {
 
         {/* Provider Summary Cards */}
         <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-          {["gemini", "deepgram", "indextts"].map((prov) => {
-            const agg = data?.totals_by_provider.find((t) => t.provider === prov);
+          {[
+            { key: "gemini", label: "Script & Vision" },
+            { key: "deepgram", label: "Speech & Voice" },
+            { key: "indextts", label: "Cloud GPU" },
+          ].map((prov) => {
+            const agg = data?.totals_by_provider.find((t) => t.provider === prov.key);
             return (
-              <div key={prov} className="border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-1">
-                <div className="text-xs font-mono uppercase text-slate-400">{prov}</div>
+              <div key={prov.key} className="border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-1">
+                <div className="text-xs font-mono uppercase text-slate-400">{prov.label}</div>
                 <div className="text-2xl font-bold font-mono text-slate-100">{agg?.total_calls ?? 0} calls</div>
                 <div className="text-xs font-mono text-emerald-400">
                   {(agg?.total_chars_or_seconds ?? 0).toFixed(1)} chars / sec
@@ -54,7 +58,7 @@ export default function UsagePage() {
             <div className="p-8 text-center text-xs font-mono text-slate-500">Loading usage logs...</div>
           ) : !data || data.logs.length === 0 ? (
             <div className="p-10 text-center text-xs text-slate-500">
-              No usage events recorded yet. Run PDF Narration or Video Dubbing once Phase 4/5 is active.
+              No usage events recorded yet. Run PDF Narration or Video Dubbing to see activity here.
             </div>
           ) : (
             <div className="overflow-x-auto">

@@ -6,7 +6,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import auth, health, integrations, pdf, projects, usage, video
+from app.api import auth, health, integrations, pdf, projects, usage, video, voices
 from app.core.config import settings
 from app.core.database import engine, ensure_schema_columns
 
@@ -39,4 +39,5 @@ app.include_router(integrations.worker_router)
 app.include_router(pdf.router)
 app.include_router(projects.router)
 app.include_router(video.router)
+app.include_router(voices.router)
 app.include_router(usage.router)

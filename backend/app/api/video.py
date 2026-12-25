@@ -7,11 +7,13 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
+from app.api.projects import unique_project_title
 from app.core.crypto import decrypt_secret
 from app.core.database import SessionLocal, get_db
-from app.core.security import get_verified_user
+from app.core.security import get_current_user
 from app.models.entities import Project, ScriptSegment, UsageLog, User, UserIntegration
 from app.schemas.video import (
     GenerateDubRequest,
@@ -21,7 +23,8 @@ from app.schemas.video import (
     VideoProjectSummaryOut,
     VideoSegmentOut,
 )
-from app.services import colab_worker_service, deepgram_service, dubbing_service, pocket_tts_service, separation_service, storage_service, video_service
+from app.services import colab_worker_service, deepgram_service, dubbing_service, separation_service, storage_service, subtitle_service, video_service
+from app.services.job_queue import JobCancelledError, QueuedJobEntry, estimate_initial_eta, job_queue
 
 router = APIRouter(prefix="/api/video", tags=["video"])
 
@@ -48,6 +51,21 @@ def _close_bg_session(db: Session, gen: Optional[Any]) -> None:
             pass
     else:
         db.close()
+
+
+async def _run_db_op(app_overrides: dict[Any, Any], fn):
+    """Execute a short-lived DB operation with 1 retry on transient OperationalError / SSL EOF."""
+    for attempt in range(2):
+        db, gen = _open_bg_session(app_overrides)
+        try:
+            return fn(db)
+        except OperationalError:
+            db.rollback()
+            if attempt == 1:
+                raise
+            await asyncio.sleep(0.5)
+        finally:
+            _close_bg_session(db, gen)
 
 
 def _get_user_video_project(db: Session, user: User, project_id: str) -> Project:
@@ -85,6 +103,47 @@ def _get_job_state(project_id: str, user_id: str) -> dict[str, Any]:
         }
         _VIDEO_JOBS[project_id] = state
     return state
+
+
+def _friendly_video_error(exc: Exception) -> str:
+    if isinstance(exc, JobCancelledError):
+        return "Generation stopped by user."
+    msg = str(getattr(exc, "detail", None) or exc)
+    low = msg.lower()
+    if "colab gpu worker synthesis failed" in low or "colab worker synthesis error" in low:
+        return msg
+    if "colab gpu tunnel" in low or "disconnected or unreachable" in low:
+        return "Colab GPU tunnel is unreachable or disconnected. Reconnect in Settings or switch to Deepgram."
+    if "408" in msg or "slow_upload" in low or "timeout" in type(exc).__name__.lower() or "timed out" in low:
+        return "Audio upload timed out while transcribing. Please retry — your prepared audio is saved."
+    if "RemoteProtocolError" in msg or "Server disconnected" in msg or "connection was interrupted" in low:
+        return "A cloud service connection was interrupted. Please retry — your prepared audio is saved."
+    if "429" in msg or "rate limit" in low:
+        return "Service rate limit reached. Please wait a moment and retry."
+    if isinstance(exc, HTTPException):
+        if exc.status_code in (401, 403):
+            return "API key or Colab token was rejected. Please verify your credentials in Settings."
+        if isinstance(exc.detail, str):
+            detail = exc.detail
+            unsafe_tokens = ("{", "err_code", "request_id", "traceback")
+            if not any(tok in detail.lower() for tok in unsafe_tokens):
+                return detail
+    return "Video dubbing could not be completed. Please retry."
+
+
+def _cleanup_video_scratch(user_id: str, project_id: str) -> None:
+    """Delete heavy temporary WAV/work scratch files while preserving source, final MP4, BGM stem, and editable segments."""
+    try:
+        storage_service.get_source_44k_path(user_id, project_id).unlink(missing_ok=True)
+        storage_service.get_vocals_stem_path(user_id, project_id).unlink(missing_ok=True)
+        storage_service.get_stt_audio_path(user_id, project_id).unlink(missing_ok=True)
+        work_dir = storage_service.get_project_work_dir(user_id, project_id)
+        if work_dir.is_dir():
+            for pat in ("fitted_*.wav", "concat*", "seg_*.wav", "tmp_*"):
+                for fp in work_dir.glob(pat):
+                    fp.unlink(missing_ok=True)
+    except Exception:
+        pass
 
 
 def _add_usage(db: Session, user_id: str, provider: str, op: str, amount: float, status: str = "success") -> None:
@@ -139,11 +198,21 @@ def _build_status_out(db: Session, user: User, project: Project) -> VideoJobStat
     profiles_out = {
         k: SpeakerProfileOut(**v) for k, v in raw_profiles.items() if isinstance(v, dict)
     }
+    qinfo = job_queue.get_status(project.id)
+    q_status = qinfo["status"] if qinfo else ("completed" if video_ready else state["state"])
+    q_pos = qinfo["queue_position"] if qinfo else None
+    eta_sec = qinfo["eta_seconds"] if qinfo else None
+    pct = qinfo["progress_pct"] if (qinfo and qinfo["status"] == "processing") else state["percent"]
+    stage_lbl = qinfo["stage_label"] if (qinfo and qinfo["status"] in ("pending", "processing", "cancelled")) else state["stage"]
+    eff_state = "running" if q_status in ("pending", "processing") else ("cancelled" if q_status == "cancelled" else state["state"])
     return VideoJobStatusOut(
         project_id=project.id,
-        state=state["state"],
-        stage=state["stage"],
-        percent=state["percent"],
+        state=eff_state,
+        queue_status=q_status,
+        queue_position=q_pos,
+        stage=stage_lbl,
+        percent=pct,
+        eta_seconds=eta_sec,
         current_step=state["current_step"],
         total_steps=state["total_steps"],
         target_language=state["target_language"],
@@ -173,71 +242,165 @@ async def _run_video_dub_job(
     deepgram_key: str,
     worker_url: Optional[str],
     worker_token: Optional[str],
+    include_subtitles: bool = True,
+    clip_start_sec: Optional[float] = None,
+    clip_end_sec: Optional[float] = None,
+    fast_separation: Optional[bool] = None,
+    queue_entry: Optional[QueuedJobEntry] = None,
 ) -> None:
-    db, gen = _open_bg_session(app_overrides)
     state = _VIDEO_JOBS[project_id]
     try:
-        source_video = storage_service.get_source_video_path(user_id, project_id)
+        if queue_entry:
+            queue_entry.check_cancelled()
+        orig_source_video = storage_service.get_source_video_path(user_id, project_id)
         work_dir = storage_service.get_project_work_dir(user_id, project_id)
         meta = storage_service.load_video_meta(user_id, project_id) or {}
         has_source_audio = bool(meta.get("has_audio", True))
 
-        # ── STAGE 0/1: Zero-Bleed Local Stem Separation + Multilingual Nova-3 STT ──
-        state["stage"] = "Stage 1/4 — Separating vocals/BGM & diarizing speakers..."
-        state["percent"] = 8
+        source_video = orig_source_video
+        trimmed_mode = clip_start_sec is not None and clip_end_sec is not None
+        if trimmed_mode:
+            if queue_entry:
+                job_queue.update_progress(project_id, 3, "Trimming selected clip...")
+            trimmed_path = work_dir / "trimmed_source.mp4"
+            await asyncio.to_thread(
+                dubbing_service.trim_video_clip,
+                orig_source_video,
+                trimmed_path,
+                float(clip_start_sec),
+                float(clip_end_sec),
+            )
+            source_video = trimmed_path
+
+        # ── STAGE 0/1: Zero-Bleed Local Stem Separation + Multilingual STT ──
+        state["stage"] = "Preparing audio..."
+        state["percent"] = 5
+        if queue_entry:
+            job_queue.update_progress(project_id, 5, "Preparing audio...")
+            queue_entry.check_cancelled()
         source_44k_wav = storage_service.get_source_44k_path(user_id, project_id)
         vocals_44k_wav = storage_service.get_vocals_stem_path(user_id, project_id)
         no_vocals_44k_wav = storage_service.get_no_vocals_stem_path(user_id, project_id)
         stt_wav = storage_service.get_stt_audio_path(user_id, project_id)
-        if not vocals_44k_wav.is_file() or not no_vocals_44k_wav.is_file() or not stt_wav.is_file() or force_regenerate:
+        stems_ready = (
+            vocals_44k_wav.is_file()
+            and vocals_44k_wav.stat().st_size > 1024
+            and no_vocals_44k_wav.is_file()
+            and no_vocals_44k_wav.stat().st_size > 1024
+        )
+        if not stems_ready or force_regenerate or trimmed_mode:
             await asyncio.to_thread(separation_service.extract_44k_stereo_audio, source_video, source_44k_wav)
-            await asyncio.to_thread(
-                separation_service.separate_vocals_and_bgm,
-                source_44k_wav,
-                vocals_44k_wav,
-                no_vocals_44k_wav,
-            )
+            if queue_entry:
+                queue_entry.check_cancelled()
+                job_queue.update_progress(project_id, 10, "Separating vocals & background...")
+
+            use_fast_sep = fast_separation if fast_separation is not None else (tts_engine == "cloud_deepgram")
+            if use_fast_sep:
+                await asyncio.to_thread(
+                    separation_service.fast_extract_vocal_and_ducked_bgm,
+                    source_44k_wav,
+                    vocals_44k_wav,
+                    no_vocals_44k_wav,
+                )
+            else:
+                sep_stop = asyncio.Event()
+                est_sep_sec = max(15.0, float(meta.get("duration_sec") or 60.0) * 1.4)
+
+                async def _sep_ticker() -> None:
+                    import time as _t
+                    t0 = _t.time()
+                    while not sep_stop.is_set():
+                        if queue_entry and queue_entry.cancel_event.is_set():
+                            break
+                        frac = min(0.95, (_t.time() - t0) / est_sep_sec)
+                        pct = 10 + int(frac * 24)
+                        state["percent"] = pct
+                        if queue_entry:
+                            job_queue.update_progress(project_id, pct, "Separating vocals & background...")
+                        await asyncio.sleep(2.0)
+
+                ticker_task = asyncio.create_task(_sep_ticker())
+                try:
+                    await asyncio.to_thread(
+                        separation_service.separate_vocals_and_bgm,
+                        source_44k_wav,
+                        vocals_44k_wav,
+                        no_vocals_44k_wav,
+                    )
+                finally:
+                    sep_stop.set()
+                    ticker_task.cancel()
+                    await asyncio.gather(ticker_task, return_exceptions=True)
+
+        if queue_entry:
+            queue_entry.check_cancelled()
+            job_queue.update_progress(project_id, 35, "Preparing vocal track...")
+        if not stt_wav.is_file() or stt_wav.stat().st_size <= 1024 or force_regenerate:
             await asyncio.to_thread(separation_service.prepare_stt_vocals_16k, vocals_44k_wav, stt_wav)
 
-        existing_segs = (
-            db.query(ScriptSegment)
-            .filter(ScriptSegment.project_id == project_id)
-            .order_by(ScriptSegment.page_or_chunk.asc())
-            .all()
-        )
+        def _load_existing(sess: Session) -> list[dict[str, Any]]:
+            rows = (
+                sess.query(ScriptSegment)
+                .filter(ScriptSegment.project_id == project_id)
+                .order_by(ScriptSegment.page_or_chunk.asc())
+                .all()
+            )
+            return [
+                {
+                    "id": s.id,
+                    "page_or_chunk": s.page_or_chunk,
+                    "start_sec": float(s.start_sec or 0.0),
+                    "end_sec": float(s.end_sec or 1.0),
+                    "speaker_label": s.speaker_label or "Speaker 0",
+                    "source_text": s.source_text or "",
+                    "emotion_style": s.emotion_style or "",
+                }
+                for s in rows
+            ]
+
+        existing_segs = await _run_db_op(app_overrides, _load_existing)
         if existing_segs and not force_regenerate:
             utterances = []
             for s in existing_segs:
                 det_l = "en"
                 det_ls = ["en"]
-                if s.emotion_style and s.emotion_style.startswith("{"):
+                if s["emotion_style"] and s["emotion_style"].startswith("{"):
                     try:
-                        es = json.loads(s.emotion_style)
+                        es = json.loads(s["emotion_style"])
                         det_l = es.get("detected_language") or "en"
                         det_ls = es.get("detected_languages") or [det_l]
                     except Exception:
                         pass
+                lbl = s["speaker_label"]
                 utterances.append(
                     {
-                        "index": s.page_or_chunk,
-                        "start": float(s.start_sec or 0.0),
-                        "end": float(s.end_sec or 1.0),
-                        "speaker": int(s.speaker_label.split()[-1]) if s.speaker_label.split()[-1].isdigit() else 0,
-                        "speaker_label": s.speaker_label,
-                        "source_text": s.source_text or "",
+                        "index": s["page_or_chunk"],
+                        "start": s["start_sec"],
+                        "end": s["end_sec"],
+                        "speaker": int(lbl.split()[-1]) if lbl.split()[-1].isdigit() else 0,
+                        "speaker_label": lbl,
+                        "source_text": s["source_text"],
                         "detected_language": det_l,
                         "detected_languages": det_ls,
                     }
                 )
         else:
+            if queue_entry:
+                job_queue.update_progress(project_id, 36, "Transcribing speech...")
             wav_bytes = stt_wav.read_bytes()
             utterances = await dubbing_service.transcribe_deepgram_nova3(deepgram_key, wav_bytes)
+            if queue_entry:
+                job_queue.update_progress(project_id, 45, "Speech transcribed")
             if not utterances:
                 raise HTTPException(status_code=400, detail="No spoken dialogue detected in uploaded video.")
             dur_s = float(meta.get("duration_sec") or 10.0)
-            _add_usage(db, user_id, "deepgram", "video_stt_nova3", dur_s, "success")
-            db.query(ScriptSegment).filter(ScriptSegment.project_id == project_id).delete()
-            db.commit()
+
+            def _save_stt(sess: Session) -> None:
+                _add_usage(sess, user_id, "deepgram", "video_stt_nova3", dur_s, "success")
+                sess.query(ScriptSegment).filter(ScriptSegment.project_id == project_id).delete()
+                sess.commit()
+
+            await _run_db_op(app_overrides, _save_stt)
 
         # Snap segment starts gently (+-150ms) to local RMS vocal onset on isolated vocals
         utterances = await asyncio.to_thread(
@@ -266,11 +429,12 @@ async def _run_video_dub_job(
             lambda spk_idx: storage_service.get_speaker_ref_path(user_id, project_id, spk_idx),
         )
         speaker_map: dict[str, str] = {}
-        for lbl, prof in speaker_profiles.items():
-            if tts_engine == "colab_indextts":
+        if tts_engine == "colab_indextts":
+            for lbl, prof in speaker_profiles.items():
                 speaker_map[lbl] = "indextts-cloned"
                 prof["voice_id"] = "indextts-cloned"
-            else:
+        else:
+            for lbl, prof in speaker_profiles.items():
                 speaker_map[lbl] = prof["voice_id"]
         state["speaker_map"] = speaker_map
         state["speaker_profiles"] = speaker_profiles
@@ -279,8 +443,11 @@ async def _run_video_dub_job(
         total = len(utterances)
         state["total_steps"] = total
         state["current_step"] = 0
-        state["stage"] = f"Stage 2/4 — Confirming voices & adapting {total} lines to {target_language}..."
-        state["percent"] = 25
+        state["stage"] = f"Adapting {total} lines to {target_language}..."
+        state["percent"] = 46
+        if queue_entry:
+            job_queue.update_progress(project_id, 46, state["stage"])
+            queue_entry.check_cancelled()
 
         if tts_engine == "cloud_deepgram":
             speaker_profiles = await dubbing_service.confirm_speaker_genders_with_gemini(
@@ -305,46 +472,41 @@ async def _run_video_dub_job(
             )
             for offset, val in enumerate(batch_res):
                 adapted_lines[b_start + offset] = val
+            pct_s2 = 46 + int((b_end / max(1, total)) * 14)
             state["current_step"] = b_end
-            state["percent"] = 25 + int((b_end / max(1, total)) * 25)
-        _add_usage(db, user_id, "gemini", "video_dub_adapt", sum(len(x) for x in adapted_lines), "success")
+            state["percent"] = pct_s2
+            state["stage"] = f"Adapting script ({b_end}/{total})..."
+            if queue_entry:
+                job_queue.update_progress(project_id, pct_s2, state["stage"])
+                queue_entry.check_cancelled()
+        await _run_db_op(
+            app_overrides,
+            lambda sess: (
+                _add_usage(sess, user_id, "gemini", "video_dub_adapt", sum(len(x) for x in adapted_lines), "success"),
+                sess.commit(),
+            ),
+        )
 
         # ── STAGE 3: Dubbed Voice Generation ──
         state["current_step"] = 0
         effective_tts_engine = tts_engine
-        if tts_engine == "local_pocket_tts":
-            pt_status = await asyncio.to_thread(pocket_tts_service.check_pocket_tts_availability)
-            if not pt_status["available"]:
-                warn_msg = f"Local Pocket TTS unavailable ({pt_status['reason']}); falling back to Deepgram Flux. {pt_status['setup_hint']}"
-                print(f"[POCKET_TTS] {warn_msg}", flush=True)
-                state["warning"] = warn_msg
-                effective_tts_engine = "cloud_deepgram"
-
-        state["stage"] = (
-            f"Stage 3/4 — Synthesizing {total} lines via "
-            f"{'Colab IndexTTS-2.5' if effective_tts_engine == 'colab_indextts' else ('Local Pocket TTS' if effective_tts_engine == 'local_pocket_tts' else 'Deepgram Flux')}..."
-        )
-        state["percent"] = 52
-        sem_s3 = asyncio.Semaphore(1 if effective_tts_engine in ("colab_indextts", "local_pocket_tts") else 3)
+        state["stage"] = "Generating voices..."
+        state["percent"] = 60
+        if queue_entry:
+            job_queue.update_progress(project_id, 60, "Generating voices...")
+            queue_entry.check_cancelled()
+        sem_s3 = asyncio.Semaphore(1 if effective_tts_engine == "colab_indextts" else 3)
         done_s3 = 0
         seg_wav_paths: list[Path] = [storage_service.get_dub_segment_audio_path(user_id, project_id, i) for i in range(total)]
 
-        if effective_tts_engine == "local_pocket_tts":
-            pt_items = [
-                {
-                    "text": adapted_lines[i],
-                    "ref_wav": speaker_refs.get(int(utterances[i]["speaker"])),
-                    "out_wav": seg_wav_paths[i],
-                }
-                for i in range(total)
-            ]
-            await asyncio.to_thread(pocket_tts_service.synthesize_segments_pocket_tts, pt_items)
-            state["current_step"] = total
-            state["percent"] = 82
-        else:
+        if True:
             async def _synth_one(i: int, utt: dict[str, Any]) -> None:
                 nonlocal done_s3
+                if queue_entry:
+                    queue_entry.check_cancelled()
                 async with sem_s3:
+                    if queue_entry:
+                        queue_entry.check_cancelled()
                     line = adapted_lines[i]
                     voice_id = speaker_map[utt["speaker_label"]]
                     if effective_tts_engine == "colab_indextts":
@@ -368,52 +530,77 @@ async def _run_video_dub_job(
                         )
                     seg_wav_paths[i].write_bytes(wav_bytes)
                     done_s3 += 1
+                    pct = 60 + int((done_s3 / max(1, total)) * 28)
                     state["current_step"] = done_s3
-                    state["percent"] = 52 + int((done_s3 / max(1, total)) * 30)
+                    state["percent"] = pct
+                    if queue_entry:
+                        job_queue.update_progress(project_id, pct, f"Generating voices ({done_s3}/{total})...")
 
-            await asyncio.gather(*(_synth_one(i, u) for i, u in enumerate(utterances)))
-        _add_usage(
-            db,
-            user_id,
-            "indextts" if tts_engine == "colab_indextts" else "deepgram",
-            "video_dub_indextts" if tts_engine == "colab_indextts" else "video_dub_deepgram_flux",
-            sum(len(x) for x in adapted_lines),
-            "success",
-        )
-
-        # Save segments to SQLite/Postgres
-        if existing_segs and not force_regenerate:
-            for i, s in enumerate(existing_segs):
-                s.voice_id = speaker_map[utterances[i]["speaker_label"]]
-                s.adapted_text = adapted_lines[i]
-                s.audio_url = str(seg_wav_paths[i])
-        else:
-            for i, utt in enumerate(utterances):
-                db.add(
-                    ScriptSegment(
-                        project_id=project_id,
-                        page_or_chunk=i,
-                        speaker_label=utt["speaker_label"],
-                        voice_id=speaker_map[utt["speaker_label"]],
-                        emotion_style=json.dumps({
-                            "detected_language": utt.get("detected_language", "en"),
-                            "detected_languages": utt.get("detected_languages", [utt.get("detected_language", "en")]),
-                        }),
-                        start_sec=utt["start"],
-                        end_sec=utt["end"],
-                        source_text=utt["source_text"],
-                        adapted_text=adapted_lines[i],
-                        audio_url=str(seg_wav_paths[i]),
-                    )
+            tasks = [asyncio.create_task(_synth_one(i, u)) for i, u in enumerate(utterances)]
+            try:
+                for fut in asyncio.as_completed(tasks):
+                    if queue_entry and queue_entry.cancel_event.is_set():
+                        raise JobCancelledError("Generation stopped by user.")
+                    await fut
+            except Exception:
+                for t in tasks:
+                    if not t.done():
+                        t.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                raise
+        def _save_final_segments(sess: Session) -> None:
+            _add_usage(
+                sess,
+                user_id,
+                "indextts" if tts_engine == "colab_indextts" else "deepgram",
+                "video_dub_indextts" if tts_engine == "colab_indextts" else "video_dub_deepgram_flux",
+                sum(len(x) for x in adapted_lines),
+                "success",
+            )
+            if existing_segs and not force_regenerate:
+                rows = (
+                    sess.query(ScriptSegment)
+                    .filter(ScriptSegment.project_id == project_id)
+                    .order_by(ScriptSegment.page_or_chunk.asc())
+                    .all()
                 )
-        proj = db.query(Project).filter(Project.id == project_id).first()
-        if proj:
-            proj.status = "dubbed"
-        db.commit()
+                for i, s in enumerate(rows):
+                    if i < len(utterances):
+                        s.voice_id = speaker_map[utterances[i]["speaker_label"]]
+                        s.adapted_text = adapted_lines[i]
+                        s.audio_url = str(seg_wav_paths[i])
+            else:
+                for i, utt in enumerate(utterances):
+                    sess.add(
+                        ScriptSegment(
+                            project_id=project_id,
+                            page_or_chunk=i,
+                            speaker_label=utt["speaker_label"],
+                            voice_id=speaker_map[utt["speaker_label"]],
+                            emotion_style=json.dumps({
+                                "detected_language": utt.get("detected_language", "en"),
+                                "detected_languages": utt.get("detected_languages", [utt.get("detected_language", "en")]),
+                            }),
+                            start_sec=utt["start"],
+                            end_sec=utt["end"],
+                            source_text=utt["source_text"],
+                            adapted_text=adapted_lines[i],
+                            audio_url=str(seg_wav_paths[i]),
+                        )
+                    )
+            proj = sess.query(Project).filter(Project.id == project_id).first()
+            if proj:
+                proj.status = "dubbed"
+            sess.commit()
+
+        await _run_db_op(app_overrides, _save_final_segments)
 
         # ── STAGE 4: FFmpeg Timing Alignment & Final Video Mux ──
-        state["stage"] = "Stage 4/4 — Aligning timing & muxing final dubbed MP4..."
-        state["percent"] = 86
+        state["stage"] = "Finalizing video..."
+        state["percent"] = 89
+        if queue_entry:
+            job_queue.update_progress(project_id, 89, "Finalizing video...")
+            queue_entry.check_cancelled()
         final_out = storage_service.get_final_dubbed_video_path(user_id, project_id, must_exist=False)
         seg_items = [
             {
@@ -424,6 +611,29 @@ async def _run_video_dub_job(
             }
             for i in range(total)
         ]
+        sub_ass_path: Optional[Path] = None
+        vtt_path = final_out.parent / "subtitles.vtt"
+        if include_subtitles:
+            sub_items = [
+                {
+                    "start_sec": utterances[i]["start"],
+                    "end_sec": utterances[i]["end"],
+                    "text": adapted_lines[i],
+                }
+                for i in range(total)
+            ]
+            cues = subtitle_service.build_proportional_cues(sub_items, max_chars_per_line=40)
+            if cues:
+                sub_ass_path = work_dir / "dub_subs.ass"
+                w_px = int(meta.get("width") or 1280)
+                h_px = int(meta.get("height") or 720)
+                subtitle_service.write_ass_file(cues, sub_ass_path, play_res_x=w_px, play_res_y=h_px)
+                subtitle_service.write_vtt_file(cues, vtt_path)
+            else:
+                vtt_path.unlink(missing_ok=True)
+        else:
+            vtt_path.unlink(missing_ok=True)
+
         final_dur = await asyncio.to_thread(
             dubbing_service.build_final_dubbed_video,
             source_video,
@@ -434,6 +644,7 @@ async def _run_video_dub_job(
             has_source_audio,
             clip_ref_db,
             no_vocals_44k_wav,
+            sub_ass_path,
         )
 
         seg_telemetry = {
@@ -463,19 +674,23 @@ async def _run_video_dub_job(
         storage_service.save_video_meta(user_id, project_id, meta)
 
         state["state"] = "completed"
-        state["stage"] = "Dubbing complete"
+        state["stage"] = "Ready"
         state["percent"] = 100
         state["video_stale"] = False
         state["video_duration_sec"] = final_dur
         state["error"] = None
+        _cleanup_video_scratch(user_id, project_id)
+    except JobCancelledError:
+        state["state"] = "cancelled"
+        state["stage"] = "Stopped"
+        state["error"] = None
+        raise
     except Exception as exc:
-        err_msg = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc!r}"
-        print(f"[VIDEO_DUB] project={project_id} failed: {err_msg}", flush=True)
+        print(f"[VIDEO_DUB] project={project_id} failed: {type(exc).__name__}: {exc!r}", flush=True)
         state["state"] = "failed"
         state["stage"] = "Failed"
-        state["error"] = str(err_msg)
-    finally:
-        _close_bg_session(db, gen)
+        state["error"] = _friendly_video_error(exc)
+        raise RuntimeError(state["error"]) from exc
 
 
 async def _run_rebuild_dub_job(
@@ -483,7 +698,6 @@ async def _run_rebuild_dub_job(
     user_id: str,
     project_id: str,
 ) -> None:
-    db, gen = _open_bg_session(app_overrides)
     state = _VIDEO_JOBS[project_id]
     try:
         state["stage"] = "Re-muxing updated dubbed segments..."
@@ -491,22 +705,22 @@ async def _run_rebuild_dub_job(
         source_video = storage_service.get_source_video_path(user_id, project_id)
         work_dir = storage_service.get_project_work_dir(user_id, project_id)
         meta = storage_service.load_video_meta(user_id, project_id) or {}
-        segs = (
-            db.query(ScriptSegment)
-            .filter(ScriptSegment.project_id == project_id)
-            .order_by(ScriptSegment.page_or_chunk.asc())
-            .all()
-        )
         seg_telem = meta.get("seg_telemetry") or {}
-        seg_items = [
-            {
-                "wav_path": str(storage_service.get_dub_segment_audio_path(user_id, project_id, s.page_or_chunk)),
-                "start_sec": float(s.start_sec or 0.0),
-                "end_sec": float(s.end_sec or 1.0),
-                "orig_rms_db": (seg_telem.get(str(s.page_or_chunk)) or {}).get("orig_rms_db"),
-            }
-            for s in segs
-        ]
+        seg_items = await _run_db_op(
+            app_overrides,
+            lambda sess: [
+                {
+                    "wav_path": str(storage_service.get_dub_segment_audio_path(user_id, project_id, s.page_or_chunk)),
+                    "start_sec": float(s.start_sec or 0.0),
+                    "end_sec": float(s.end_sec or 1.0),
+                    "orig_rms_db": (seg_telem.get(str(s.page_or_chunk)) or {}).get("orig_rms_db"),
+                }
+                for s in sess.query(ScriptSegment)
+                .filter(ScriptSegment.project_id == project_id)
+                .order_by(ScriptSegment.page_or_chunk.asc())
+                .all()
+            ],
+        )
         final_out = storage_service.get_final_dubbed_video_path(user_id, project_id, must_exist=False)
         final_dur = await asyncio.to_thread(
             dubbing_service.build_final_dubbed_video,
@@ -537,7 +751,7 @@ async def _run_rebuild_dub_job(
 @router.get("/projects", response_model=list[VideoProjectSummaryOut])
 def list_video_projects(
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> list[VideoProjectSummaryOut]:
     projects = (
         db.query(Project)
@@ -550,18 +764,39 @@ def list_video_projects(
         meta = storage_service.load_video_meta(current_user.id, p.id) or {}
         final_ready = storage_service.get_final_dubbed_video_path(current_user.id, p.id, must_exist=False).is_file()
         seg_count = db.query(ScriptSegment).filter(ScriptSegment.project_id == p.id).count()
+        qinfo = job_queue.get_status(p.id)
+        src_path = storage_service.get_source_video_path(current_user.id, p.id)
+        f_size = src_path.stat().st_size if src_path.is_file() else None
+        dur_s = meta.get("duration_sec")
+        tgt_lang = meta.get("target_language", "EN")
+        eng = meta.get("tts_engine", "cloud_deepgram")
+        desc = (
+            f"{round(float(dur_s))}s video dubbed to {tgt_lang}"
+            if (final_ready and dur_s)
+            else (f"{round(float(dur_s))}s source video ready for dubbing" if dur_s else "Uploaded video project")
+        )
         out.append(
             VideoProjectSummaryOut(
                 id=p.id,
                 title=p.title,
                 status=p.status,
-                duration_sec=meta.get("duration_sec"),
+                description=desc,
+                file_size_bytes=f_size,
+                target_language=tgt_lang,
+                tts_engine=eng,
+                duration_sec=dur_s,
                 width=meta.get("width"),
                 height=meta.get("height"),
                 fps=meta.get("fps"),
                 has_audio=bool(meta.get("has_audio", True)),
                 video_ready=final_ready,
                 segment_count=seg_count,
+                queue_status=qinfo["status"] if qinfo else ("completed" if final_ready else "idle"),
+                queue_position=qinfo["queue_position"] if qinfo else None,
+                progress_pct=qinfo["progress_pct"] if qinfo else (100 if final_ready else 0),
+                stage_label=qinfo["stage_label"] if qinfo else ("Ready" if final_ready else None),
+                eta_seconds=qinfo["eta_seconds"] if qinfo else None,
+                error=qinfo["error"] if qinfo else None,
                 created_at=p.created_at,
             )
         )
@@ -573,7 +808,7 @@ async def upload_video_project(
     file: UploadFile = File(...),
     title: Optional[str] = Form(default=None),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> VideoProjectSummaryOut:
     filename = file.filename or "video.mp4"
     ext = Path(filename).suffix.lower()
@@ -585,7 +820,8 @@ async def upload_video_project(
     if len(data) > MAX_VIDEO_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail="Video file exceeds 100 MB limit.")
 
-    clean_title = (title or Path(filename).stem).strip()[:255] or "Untitled Video"
+    raw_title = (title or Path(filename).stem).strip() or "Untitled Video"
+    clean_title = unique_project_title(db, current_user.id, "video_dub", raw_title)
     project = Project(user_id=current_user.id, type="video_dub", title=clean_title, status="uploaded")
     db.add(project)
     db.commit()
@@ -620,7 +856,7 @@ async def upload_video_project(
 def get_video_project(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> VideoJobStatusOut:
     project = _get_user_video_project(db, current_user, project_id)
     return _build_status_out(db, current_user, project)
@@ -630,7 +866,7 @@ def get_video_project(
 def get_video_poster(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> FileResponse:
     project = _get_user_video_project(db, current_user, project_id)
     poster_path = storage_service.get_video_poster_path(current_user.id, project.id)
@@ -643,7 +879,7 @@ def get_video_poster(
 def delete_video_project(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> dict[str, bool]:
     project = _get_user_video_project(db, current_user, project_id)
     _VIDEO_JOBS.pop(project.id, None)
@@ -659,7 +895,7 @@ async def generate_dubbed_video(
     req: GenerateDubRequest,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> VideoJobStatusOut:
     project = _get_user_video_project(db, current_user, project_id)
     state = _get_job_state(project.id, current_user.id)
@@ -690,11 +926,26 @@ async def generate_dubbed_video(
             "Connect the free Colab IndexTTS-2.5 worker in Settings for native ZH/JA/ES/AR dubbing & voice cloning."
         )
 
+    meta = storage_service.load_video_meta(current_user.id, project.id) or {}
+    full_dur = float(meta.get("duration_sec") or 30.0)
+    if req.clip_start_sec is not None or req.clip_end_sec is not None:
+        st_s = float(req.clip_start_sec or 0.0)
+        en_s = float(req.clip_end_sec if req.clip_end_sec is not None else full_dur)
+        if st_s < 0.0 or en_s <= st_s or en_s > full_dur + 0.5:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid clip range ({st_s:.1f}s - {en_s:.1f}s) for {full_dur:.1f}s video.",
+            )
+        dur_est = max(1.0, en_s - st_s)
+    else:
+        st_s, en_s = None, None
+        dur_est = full_dur
+
     state.update(
         {
             "state": "running",
-            "stage": "Stage 1/4 — Starting video dubbing...",
-            "percent": 3,
+            "stage": "Waiting in queue...",
+            "percent": 0,
             "current_step": 0,
             "total_steps": 0,
             "target_language": req.target_language,
@@ -705,8 +956,23 @@ async def generate_dubbed_video(
         }
     )
 
-    task = asyncio.create_task(
-        _run_video_dub_job(
+    meta["tts_engine"] = req.tts_engine
+    meta["target_language"] = req.target_language
+    meta["bg_volume"] = req.bg_volume
+    storage_service.save_video_meta(current_user.id, project.id, meta)
+
+    init_eta = estimate_initial_eta("video", dur_est, req.tts_engine)
+
+    def _on_cancel() -> None:
+        state["state"] = "cancelled"
+        state["stage"] = "Stopped"
+        state["error"] = None
+
+    job_queue.enqueue(
+        project_id=project.id,
+        job_type="video",
+        initial_eta_seconds=init_eta,
+        coro_factory=lambda qentry: _run_video_dub_job(
             app_overrides=request.app.dependency_overrides,
             user_id=current_user.id,
             project_id=project.id,
@@ -719,18 +985,52 @@ async def generate_dubbed_video(
             deepgram_key=deepgram_key,
             worker_url=worker_url,
             worker_token=worker_token,
-        )
+            include_subtitles=req.include_subtitles,
+            clip_start_sec=st_s,
+            clip_end_sec=en_s,
+            fast_separation=req.fast_separation,
+            queue_entry=qentry,
+        ),
+        on_cancel_cb=_on_cancel,
     )
-    _BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_TASKS.discard)
     return _build_status_out(db, current_user, project)
+
+
+@router.post("/projects/{project_id}/cancel", response_model=VideoJobStatusOut)
+def cancel_dub_job(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> VideoJobStatusOut:
+    project = _get_user_video_project(db, current_user, project_id)
+    res = job_queue.cancel(project.id)
+    state = _get_job_state(project.id, current_user.id)
+    if res in ("cancelled", "cancelling"):
+        state["state"] = "cancelled"
+        state["stage"] = "Stopped"
+        state["error"] = None
+    return _build_status_out(db, current_user, project)
+
+
+@router.get("/projects/{project_id}/subtitles.vtt", response_model=None)
+def get_video_subtitles_vtt(
+    project_id: str,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Response:
+    project = _get_user_video_project(db, current_user, project_id)
+    final_path = storage_service.get_final_dubbed_video_path(current_user.id, project.id, must_exist=False)
+    vtt_path = final_path.parent / "subtitles.vtt"
+    if not vtt_path.is_file():
+        return Response(content="WEBVTT\n\n", media_type="text/vtt")
+    return FileResponse(path=str(vtt_path), media_type="text/vtt")
 
 
 @router.get("/projects/{project_id}/status", response_model=VideoJobStatusOut)
 def get_dub_status(
     project_id: str,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> VideoJobStatusOut:
     project = _get_user_video_project(db, current_user, project_id)
     return _build_status_out(db, current_user, project)
@@ -769,7 +1069,7 @@ def stream_dubbed_video(
     request: Request,
     download: int = Query(default=0),
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> Response:
     project = _get_user_video_project(db, current_user, project_id)
     final_path = storage_service.get_final_dubbed_video_path(current_user.id, project.id, must_exist=True)
@@ -782,7 +1082,7 @@ def stream_source_video(
     project_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> Response:
     project = _get_user_video_project(db, current_user, project_id)
     src_path = storage_service.get_source_video_path(current_user.id, project.id)
@@ -795,7 +1095,7 @@ async def regenerate_dub_segment(
     seg_id: str,
     req: RegenerateSegmentRequest,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> VideoSegmentOut:
     project = _get_user_video_project(db, current_user, project_id)
     seg = (
@@ -891,7 +1191,7 @@ async def rebuild_dubbed_video(
     project_id: str,
     request: Request,
     db: Session = Depends(get_db),
-    current_user: User = Depends(get_verified_user),
+    current_user: User = Depends(get_current_user),
 ) -> VideoJobStatusOut:
     project = _get_user_video_project(db, current_user, project_id)
     state = _get_job_state(project.id, current_user.id)
@@ -899,11 +1199,14 @@ async def rebuild_dubbed_video(
         raise HTTPException(status_code=409, detail="A dubbing job is already running.")
 
     state["state"] = "running"
-    state["stage"] = "Re-muxing updated dubbed segments..."
-    state["percent"] = 50
+    state["stage"] = "Waiting in queue..."
+    state["percent"] = 0
     state["error"] = None
 
-    task = asyncio.create_task(_run_rebuild_dub_job(request.app.dependency_overrides, current_user.id, project.id))
-    _BACKGROUND_TASKS.add(task)
-    task.add_done_callback(_BACKGROUND_TASKS.discard)
+    job_queue.enqueue(
+        project_id=project.id,
+        job_type="video",
+        initial_eta_seconds=15,
+        coro_factory=lambda _qe: _run_rebuild_dub_job(request.app.dependency_overrides, current_user.id, project.id),
+    )
     return _build_status_out(db, current_user, project)
