@@ -1,0 +1,1667 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Video Dubbing Studio</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = {
+      darkMode: 'class',
+      theme: {
+        extend: {
+          fontFamily: {
+            sans: ['Inter', 'system-ui', '-apple-system', 'sans-serif'],
+            mono: ['JetBrains Mono', 'ui-monospace', 'SFMono-Regular', 'Menlo', 'monospace'],
+          },
+        },
+      },
+    };
+  </script>
+  <style>
+    ::-webkit-scrollbar { width: 6px; height: 6px; }
+    ::-webkit-scrollbar-track { background: #09090b; }
+    ::-webkit-scrollbar-thumb { background: #27272a; border-radius: 3px; }
+    ::-webkit-scrollbar-thumb:hover { background: #3f3f46; }
+  </style>
+</head>
+<body class="bg-zinc-950 text-zinc-100 antialiased min-h-screen flex flex-col select-none">
+
+  <!-- Inline Toast Notification -->
+  <div id="toast-banner" class="hidden fixed top-16 right-4 z-50 max-w-md px-3.5 py-2.5 rounded-md border text-xs font-medium shadow-lg transition-all"></div>
+
+  <!-- =================================================================== -->
+  <!-- VIEW 1: OPEN-SOURCE LANDING & AUTHENTICATION PAGE                    -->
+  <!-- =================================================================== -->
+  <div id="view-landing" class="hidden min-h-screen flex flex-col bg-zinc-950">
+    <header class="border-b border-zinc-800/80 bg-zinc-900/50 px-6 py-4 flex items-center justify-between">
+      <div class="flex items-center gap-2.5">
+        <span class="w-2.5 h-2.5 rounded-full bg-emerald-500"></span>
+        <span class="font-semibold tracking-tight text-sm text-zinc-100">AI VIDEO DUBBING STUDIO</span>
+        <span class="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400 border border-zinc-700">OPEN SOURCE</span>
+      </div>
+      <span class="text-xs font-mono text-zinc-500">Self-Contained GPU Dubbing Engine</span>
+    </header>
+
+    <main class="flex-1 max-w-6xl w-full mx-auto px-6 py-10 grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
+      <!-- Left: Product Story & 6-Stage Architecture -->
+      <div class="lg:col-span-7 space-y-6">
+        <div class="space-y-3">
+          <div class="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-emerald-950/60 border border-emerald-800/60 text-emerald-300 text-[11px] font-mono">
+            Zero-Shot Voice Cloning &bull; Emotion Transfer &bull; Non-Verbal Preservation
+          </div>
+          <h1 class="text-3xl sm:text-4xl font-bold tracking-tight text-zinc-100">
+            Studio-grade AI video dubbing, running on your own GPU &amp; Google Drive.
+          </h1>
+          <p class="text-sm text-zinc-400 leading-relaxed">
+            Built to solve flat, robotic voiceovers: this pipeline separates dialogue from background music, profiles each speaker's timbre and energy, aligns speech to vocal onsets, and preserves laughs, gasps, and breaths outside spoken lines.
+          </p>
+        </div>
+
+        <div class="border border-zinc-800 rounded-lg bg-zinc-900/40 p-5 space-y-3">
+          <div class="text-xs font-semibold uppercase tracking-wider text-zinc-400">6-Stage Open-Source Architecture</div>
+          <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+            <div class="border border-zinc-800 bg-zinc-950/70 rounded p-3">
+              <div class="font-mono text-[10px] text-emerald-400">01 &bull; DEMUCS (CUDA)</div>
+              <div class="font-medium text-zinc-200 mt-0.5">Vocal &amp; BGM Separation</div>
+              <div class="text-zinc-500 mt-0.5">Isolates clean dialogue stems while preserving SFX and music.</div>
+            </div>
+            <div class="border border-zinc-800 bg-zinc-950/70 rounded p-3">
+              <div class="font-mono text-[10px] text-emerald-400">02 &bull; SILENCE-AWARE CHUNKING</div>
+              <div class="font-medium text-zinc-200 mt-0.5">Dialogue- &amp; Action-Safe Splits</div>
+              <div class="text-zinc-500 mt-0.5">Splits long videos only on vocal-free pauses with &plusmn;0.35s safety padding.</div>
+            </div>
+            <div class="border border-zinc-800 bg-zinc-950/70 rounded p-3">
+              <div class="font-mono text-[10px] text-emerald-400">03 &bull; WHISPER TURBO + CAMPPLUS</div>
+              <div class="font-medium text-zinc-200 mt-0.5">Word Timing &amp; Global Speaker Bank</div>
+              <div class="text-zinc-500 mt-0.5">Local speaker clustering with F0 pitch &amp; vocal-onset snapping.</div>
+            </div>
+            <div class="border border-zinc-800 bg-zinc-950/70 rounded p-3">
+              <div class="font-mono text-[10px] text-emerald-400">04 &bull; GEMINI</div>
+              <div class="font-medium text-zinc-200 mt-0.5">Polish &amp; Syllable Adaptation</div>
+              <div class="text-zinc-500 mt-0.5">Fixes OCR typos or translates with glossary consistency.</div>
+            </div>
+            <div class="border border-zinc-800 bg-zinc-950/70 rounded p-3">
+              <div class="font-mono text-[10px] text-emerald-400">05 &bull; INDEXTTS-2.5</div>
+              <div class="font-medium text-zinc-200 mt-0.5">Voice Cloning &amp; Pacing</div>
+              <div class="text-zinc-500 mt-0.5">BigVGAN CUDA synthesis with native duration_factor fit.</div>
+            </div>
+            <div class="border border-zinc-800 bg-zinc-950/70 rounded p-3">
+              <div class="font-mono text-[10px] text-emerald-400">06 &bull; FFMPEG SIDECHAIN</div>
+              <div class="font-medium text-zinc-200 mt-0.5">Non-Verbal Mix &amp; Mux</div>
+              <div class="text-zinc-500 mt-0.5">Keeps breaths/laughs and ducks BGM smoothly under speech.</div>
+            </div>
+          </div>
+        </div>
+
+        <div class="border border-zinc-800/80 rounded-lg bg-zinc-900/20 px-4 py-3 text-xs text-zinc-400">
+          <strong class="text-zinc-200">Clean Workspace Separation:</strong> Heavy AI weights stay on local runtime disk (<code class="font-mono text-zinc-300">/content</code>) for maximum GPU speed, while your source videos, dubbed MP4s, and SQLite database (<code class="font-mono text-zinc-300">ai_dub.db</code>) persist in Google Drive (<code class="font-mono text-zinc-300">MyDrive/AI</code>).
+        </div>
+      </div>
+
+      <!-- Right: Auth Card -->
+      <div class="lg:col-span-5 border border-zinc-800 rounded-xl bg-zinc-900/60 p-6 space-y-5">
+        <div class="flex rounded-lg bg-zinc-950 border border-zinc-800 p-1 text-xs">
+          <button id="auth-tab-login" onclick="switchAuthTab('login')" class="flex-1 py-1.5 rounded bg-zinc-800 text-zinc-100 font-medium transition">Sign In</button>
+          <button id="auth-tab-register" onclick="switchAuthTab('register')" class="flex-1 py-1.5 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">Create Account</button>
+        </div>
+
+        <div id="auth-error" class="hidden px-3 py-2 rounded border border-red-800 bg-red-950/60 text-red-300 text-xs"></div>
+
+        <form id="form-login" onsubmit="handleLogin(event)" class="space-y-3.5">
+          <div>
+            <label class="block text-xs text-zinc-400 mb-1">Username or Email</label>
+            <input id="login-ident" type="text" required placeholder="e.g. demo_evaluator"
+              class="w-full bg-zinc-950 border border-zinc-800 rounded-md px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-emerald-600" />
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-400 mb-1">Password</label>
+            <input id="login-password" type="password" required placeholder="••••••••"
+              class="w-full bg-zinc-950 border border-zinc-800 rounded-md px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-emerald-600" />
+          </div>
+          <button type="submit" class="w-full py-2 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition">
+            Sign In to Studio
+          </button>
+        </form>
+
+        <form id="form-register" onsubmit="handleRegister(event)" class="hidden space-y-3.5">
+          <div>
+            <label class="block text-xs text-zinc-400 mb-1">Username</label>
+            <input id="reg-username" type="text" required minlength="3" placeholder="min 3 characters"
+              class="w-full bg-zinc-950 border border-zinc-800 rounded-md px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-emerald-600" />
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-400 mb-1">Email</label>
+            <input id="reg-email" type="email" required placeholder="you@example.com"
+              class="w-full bg-zinc-950 border border-zinc-800 rounded-md px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-emerald-600" />
+          </div>
+          <div>
+            <label class="block text-xs text-zinc-400 mb-1">Password</label>
+            <input id="reg-password" type="password" required minlength="6" placeholder="min 6 characters"
+              class="w-full bg-zinc-950 border border-zinc-800 rounded-md px-3 py-2 text-xs text-zinc-100 focus:outline-none focus:border-emerald-600" />
+          </div>
+          <button type="submit" class="w-full py-2 rounded-md bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold transition">
+            Create Studio Account
+          </button>
+        </form>
+
+        <div class="relative flex items-center py-1">
+          <div class="flex-grow border-t border-zinc-800"></div>
+          <span class="shrink mx-3 text-[11px] font-mono text-zinc-500">OR</span>
+          <div class="flex-grow border-t border-zinc-800"></div>
+        </div>
+
+        <button onclick="handleDemoLogin()" class="w-full py-2 rounded-md border border-zinc-700 bg-zinc-800/80 hover:bg-zinc-800 text-zinc-200 text-xs font-medium transition">
+          Quick Demo Login (demo_evaluator)
+        </button>
+      </div>
+    </main>
+  </div>
+
+  <!-- =================================================================== -->
+  <!-- VIEW 2: DYNAMIC STUDIO DASHBOARD                                     -->
+  <!-- =================================================================== -->
+  <div id="view-studio" class="hidden h-screen flex flex-col overflow-hidden">
+
+    <!-- Full-Width Runtime Disconnect Banner -->
+    <div id="runtime-disconnect-banner" class="hidden bg-red-950/90 border-b border-red-700 px-4 py-2 text-xs font-medium text-red-200 flex items-center justify-center gap-2 shrink-0">
+      <span>&#9888;&#65039; Google Colab runtime disconnected or unreachable. Reconnect your GPU runtime in Colab and re-run Cell 2.</span>
+    </div>
+
+    <!-- Top Control Bar -->
+    <header class="h-14 border-b border-zinc-800 bg-zinc-900/80 px-4 flex items-center justify-between gap-3 shrink-0">
+      <div class="flex items-center gap-3 min-w-0">
+        <div class="w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0" id="sse-dot" title="Live Connection"></div>
+        <span class="font-semibold tracking-tight text-sm text-zinc-100 whitespace-nowrap">AI DUBBING STUDIO</span>
+        <div id="runtime-badge" class="inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-emerald-800/70 bg-emerald-950/50 text-[10px] font-mono text-emerald-300 shrink-0">
+          <span id="runtime-dot" class="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse"></span>
+          <span id="runtime-text">Runtime Connected</span>
+        </div>
+        <span class="text-zinc-700">|</span>
+        <span id="selected-video-label" class="text-xs font-mono text-zinc-300 truncate max-w-xs">No video selected</span>
+      </div>
+
+      <div class="flex items-center gap-2 shrink-0">
+        <div class="inline-flex rounded-md bg-zinc-950 border border-zinc-800 p-0.5 text-xs">
+          <button id="mode-preview" onclick="setMode('preview_60s')" class="px-2.5 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition">60s Preview</button>
+          <button id="mode-full" onclick="setMode('full')" class="px-2.5 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition">Full Video</button>
+        </div>
+
+        <button id="btn-extract" onclick="startJob(true, false)" disabled
+          class="px-3 py-1.5 rounded-md text-xs font-medium border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 disabled:opacity-40 disabled:pointer-events-none transition">
+          Extract Script Only
+        </button>
+
+        <button id="btn-run" onclick="startJob(false, false)" disabled
+          class="px-3.5 py-1.5 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40 disabled:pointer-events-none transition">
+          Run Full Pipeline
+        </button>
+
+        <button id="btn-cancel" onclick="cancelJob()" disabled
+          class="px-3 py-1.5 rounded-md text-xs font-medium bg-red-600 hover:bg-red-500 text-white disabled:bg-zinc-900 disabled:text-zinc-600 disabled:border disabled:border-zinc-800 disabled:pointer-events-none transition">
+          Cancel Job
+        </button>
+
+        <span class="text-zinc-700">|</span>
+        <div class="flex items-center gap-2">
+          <span id="user-pill" class="px-2 py-1 rounded bg-zinc-950 border border-zinc-800 text-[11px] font-mono text-zinc-300">user</span>
+          <button onclick="handleLogout()" class="px-2.5 py-1 rounded border border-zinc-800 hover:border-zinc-700 text-[11px] text-zinc-400 hover:text-zinc-100 transition">
+            Logout
+          </button>
+        </div>
+      </div>
+    </header>
+
+    <!-- Dynamic Environment & Workspace Bar -->
+    <div id="env-bar" class="border-b border-zinc-800 bg-zinc-900/50 px-5 py-2.5 shrink-0">
+      <!-- State A: Modules NOT Ready -->
+      <div id="env-locked" class="hidden flex flex-col gap-2">
+        <div class="flex items-center justify-between gap-4 flex-wrap">
+          <div class="flex items-center gap-2.5">
+            <span class="px-2 py-0.5 rounded text-[10px] font-mono uppercase bg-amber-950/70 text-amber-300 border border-amber-800/70">SETUP REQUIRED</span>
+            <span class="text-xs text-zinc-200">
+              Essential AI models are not installed on local GPU disk yet. Download modules to unlock video dubbing.
+            </span>
+          </div>
+          <button id="btn-download-modules" onclick="downloadModules()" class="px-3.5 py-1.5 rounded-md text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40 transition">
+            Download Essential Modules
+          </button>
+        </div>
+        <div id="setup-progress-wrap" class="hidden space-y-1.5 pt-1">
+          <div class="flex items-center justify-between text-[11px] font-mono text-zinc-300">
+            <span id="setup-phase-label">Phase 1/4 — Initializing...</span>
+            <span id="setup-percent-label">0%</span>
+          </div>
+          <div class="w-full h-1.5 bg-zinc-950 rounded-full overflow-hidden">
+            <div id="setup-progress-bar" class="h-full bg-emerald-500 transition-all duration-300" style="width: 0%"></div>
+          </div>
+        </div>
+      </div>
+
+      <!-- State B: Modules Ready -->
+      <div id="env-ready" class="hidden flex items-center justify-between gap-4 flex-wrap">
+        <div class="flex items-center gap-3 flex-wrap">
+          <span class="px-2 py-0.5 rounded text-[10px] font-mono uppercase bg-emerald-950/70 text-emerald-300 border border-emerald-800/70">
+            MODULES READY (Local GPU Cache)
+          </span>
+          <span id="drive-workspace-badge" class="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-950 text-zinc-300 border border-zinc-800">
+            Drive Connected: DB, Inputs &amp; Outputs
+          </span>
+        </div>
+        <span class="text-[11px] font-mono text-zinc-500">All checkpoints verified on local runtime disk</span>
+      </div>
+    </div>
+
+    <!-- Main Layout -->
+    <div class="flex-1 flex min-h-0">
+
+      <!-- Left Sidebar: Media Library -->
+      <aside class="w-72 border-r border-zinc-800 bg-zinc-900/40 flex flex-col shrink-0">
+        <div class="px-3.5 py-2.5 border-b border-zinc-800 flex items-center justify-between">
+          <span class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Drive Media Library</span>
+          <button onclick="loadVideos()" class="text-xs text-zinc-400 hover:text-zinc-100 px-1.5 py-0.5 rounded border border-zinc-800 hover:border-zinc-700 transition">
+            Refresh
+          </button>
+        </div>
+        <div class="p-2 border-b border-zinc-800/70">
+          <input id="video-search" type="text" placeholder="Filter videos..." oninput="renderVideoList()"
+            class="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-xs text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-zinc-600" />
+        </div>
+        <div id="video-list" class="flex-1 overflow-y-auto p-2 space-y-1">
+          <div class="text-xs text-zinc-500 p-3 text-center">Loading Drive library...</div>
+        </div>
+      </aside>
+
+      <!-- Right Workspace -->
+      <main class="flex-1 flex flex-col min-w-0 min-h-0 bg-zinc-950">
+
+        <!-- 6-Stage Pipeline Stepper + Persistent Multi-Process Terminal -->
+        <section class="border-b border-zinc-800 bg-zinc-900/30 px-5 py-3 shrink-0">
+          <div class="flex items-center justify-between mb-2.5 gap-3">
+            <div class="flex items-center gap-3 min-w-0">
+              <span id="job-status-badge" class="px-2 py-0.5 rounded text-[11px] font-mono uppercase bg-zinc-800 text-zinc-400 border border-zinc-700 shrink-0">
+                IDLE
+              </span>
+              <span id="job-detail" class="text-xs text-zinc-300 truncate">Select a video from the Drive library to begin.</span>
+            </div>
+            <div class="flex items-center gap-4 text-xs font-mono text-zinc-400 shrink-0">
+              <span id="job-counter" class="hidden">[0/0]</span>
+              <span id="job-percent">0%</span>
+              <span id="job-timer">00:00</span>
+              <button onclick="toggleLogDrawer()" id="btn-toggle-logs" class="text-zinc-300 hover:text-zinc-100 underline underline-offset-2">
+                Terminal
+              </button>
+            </div>
+          </div>
+
+          <!-- Horizontal 6-Stage Stepper -->
+          <div class="grid grid-cols-6 gap-2 mb-2.5" id="stepper">
+            <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="1">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10px] font-mono text-zinc-500">01</span>
+                <span class="step-time text-[10px] font-mono text-zinc-400">Pending</span>
+              </div>
+              <div class="font-medium text-zinc-300 truncate">Demucs</div>
+            </div>
+            <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="2">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10px] font-mono text-zinc-500">02</span>
+                <span class="step-time text-[10px] font-mono text-zinc-400">Pending</span>
+              </div>
+              <div class="font-medium text-zinc-300 truncate">Chunking</div>
+            </div>
+            <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="3">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10px] font-mono text-zinc-500">03</span>
+                <span class="step-time text-[10px] font-mono text-zinc-400">Pending</span>
+              </div>
+              <div id="stage-3-title" class="font-medium text-zinc-300 truncate">Whisper+CAMPPlus</div>
+            </div>
+            <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="4">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10px] font-mono text-zinc-500">04</span>
+                <span class="step-time text-[10px] font-mono text-zinc-400">Pending</span>
+              </div>
+              <div class="font-medium text-zinc-300 truncate">Polish</div>
+            </div>
+            <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="5">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10px] font-mono text-zinc-500">05</span>
+                <span class="step-time text-[10px] font-mono text-zinc-400">Pending</span>
+              </div>
+              <div class="font-medium text-zinc-300 truncate">IndexTTS-2.5</div>
+            </div>
+            <div class="step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs" data-stage="6">
+              <div class="flex items-center justify-between gap-1">
+                <span class="text-[10px] font-mono text-zinc-500">06</span>
+                <span class="step-time text-[10px] font-mono text-zinc-400">Pending</span>
+              </div>
+              <div class="font-medium text-zinc-300 truncate">Mix &amp; Mux</div>
+            </div>
+          </div>
+
+          <!-- Progress Bar -->
+          <div class="w-full h-1.5 bg-zinc-900 rounded-full overflow-hidden">
+            <div id="progress-bar" class="h-full bg-emerald-500 transition-all duration-300" style="width: 0%"></div>
+          </div>
+
+          <!-- Persistent Multi-Process Terminal Drawer -->
+          <div id="log-drawer" class="hidden mt-3 border border-zinc-800 rounded bg-zinc-950 overflow-hidden">
+            <!-- Live Command Status & Timer Bar Above Terminal -->
+            <div id="cmd-status-bar" class="px-3 py-2 border-b border-zinc-800 bg-zinc-900/80 flex items-center justify-between gap-3 text-[11px] font-mono">
+              <div class="flex items-center gap-2 min-w-0">
+                <span id="cmd-dot" class="w-2 h-2 rounded-full bg-zinc-600 shrink-0"></span>
+                <span id="cmd-status-text" class="text-zinc-400 truncate">IDLE — Waiting for command</span>
+              </div>
+              <div class="flex items-center gap-3 shrink-0">
+                <span id="cmd-timer" class="text-zinc-300">00:00</span>
+                <button id="btn-copy-logs" onclick="copyLogs()" class="text-zinc-300 hover:text-zinc-100 underline underline-offset-2 transition">Copy Logs</button>
+              </div>
+            </div>
+            <!-- Chronological Process Sessions Container -->
+            <div id="terminal-sessions" class="max-h-56 overflow-y-auto p-2 space-y-2">
+              <div class="text-[11px] font-mono text-zinc-600 px-2 py-3 text-center">No process sessions recorded yet.</div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Workspace Tabs -->
+        <div class="border-b border-zinc-800 px-5 flex items-center justify-between bg-zinc-900/20 shrink-0">
+          <div class="flex items-center gap-1">
+            <button id="tab-btn-player" onclick="switchTab('player')"
+              class="px-3 py-2.5 text-xs font-medium border-b-2 border-emerald-500 text-zinc-100">
+              Video Monitor
+            </button>
+            <button id="tab-btn-script" onclick="switchTab('script')"
+              class="px-3 py-2.5 text-xs font-medium border-b-2 border-transparent text-zinc-400 hover:text-zinc-200">
+              Script Inspector
+              <span id="script-count-badge" class="hidden ml-1.5 px-1.5 py-0.2 rounded bg-zinc-800 text-zinc-300 font-mono text-[10px]">0</span>
+            </button>
+            <button id="tab-btn-history" onclick="switchTab('history')"
+              class="px-3 py-2.5 text-xs font-medium border-b-2 border-transparent text-zinc-400 hover:text-zinc-200">
+              Job History
+            </button>
+          </div>
+
+          <div id="player-toolbar" class="flex items-center gap-2 py-1.5">
+            <div class="inline-flex rounded bg-zinc-900 border border-zinc-800 p-0.5 text-[11px]">
+              <button id="view-side" onclick="setPlayerLayout('side')" class="px-2 py-0.5 rounded bg-zinc-800 text-zinc-100">Side-by-Side</button>
+              <button id="view-toggle" onclick="setPlayerLayout('toggle')" class="px-2 py-0.5 rounded text-zinc-400 hover:text-zinc-200">A/B Toggle</button>
+            </div>
+            <button id="btn-ab-switch" onclick="toggleABSource()" class="hidden px-2.5 py-1 rounded text-[11px] font-mono border border-zinc-700 bg-zinc-800 text-zinc-200">
+              Showing: DUBBED
+            </button>
+            <a id="btn-download" href="#" download
+              class="hidden px-2.5 py-1 rounded text-[11px] font-medium bg-emerald-700 hover:bg-emerald-600 border border-emerald-600 text-white transition">
+              Download Dubbed MP4
+            </a>
+          </div>
+        </div>
+
+        <!-- Tab Content: Video Monitor -->
+        <div id="tab-player" class="flex-1 flex flex-col min-h-0 p-4 overflow-y-auto">
+          <div id="player-empty" class="flex-1 flex items-center justify-center border border-dashed border-zinc-800 rounded-lg text-xs text-zinc-500">
+            Select a video on the left to preview Original vs. Dubbed output.
+          </div>
+
+          <div id="player-stage" class="hidden flex-1 flex flex-col gap-3 min-h-0">
+            <div id="video-grid" class="grid grid-cols-1 lg:grid-cols-2 gap-4 flex-1 min-h-0">
+              <div id="panel-original" class="flex flex-col border border-zinc-800 rounded-lg bg-zinc-900/40 overflow-hidden">
+                <div class="px-3 py-1.5 border-b border-zinc-800 flex items-center justify-between text-xs">
+                  <span class="font-mono text-zinc-400">ORIGINAL</span>
+                  <button onclick="muteTrack('original')" id="mute-orig-btn" class="text-[11px] font-mono text-zinc-400 hover:text-zinc-100">Audio: ON</button>
+                </div>
+                <div class="flex-1 bg-black flex items-center justify-center min-h-[240px]">
+                  <video id="vid-original" controls preload="metadata" class="w-full h-full max-h-[55vh] object-contain"></video>
+                </div>
+              </div>
+
+              <div id="panel-dubbed" class="flex flex-col border border-zinc-800 rounded-lg bg-zinc-900/40 overflow-hidden">
+                <div class="px-3 py-1.5 border-b border-zinc-800 flex items-center justify-between text-xs">
+                  <span class="font-mono text-emerald-400">DUBBED (EN)</span>
+                  <button onclick="muteTrack('dubbed')" id="mute-dub-btn" class="text-[11px] font-mono text-zinc-400 hover:text-zinc-100">Audio: ON</button>
+                </div>
+                <div id="dubbed-video-wrap" class="flex-1 bg-black flex items-center justify-center min-h-[240px]">
+                  <video id="vid-dubbed" controls preload="metadata" class="w-full h-full max-h-[55vh] object-contain"></video>
+                  <div id="dubbed-placeholder" class="hidden text-xs text-zinc-500 font-mono p-6 text-center">
+                    No dubbed render found yet. Run 60s Preview or Full Video.
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="border border-zinc-800 rounded-lg bg-zinc-900/60 px-4 py-2.5 flex items-center gap-4 shrink-0">
+              <button onclick="toggleSyncedPlay()" id="btn-sync-play"
+                class="px-3 py-1 rounded bg-zinc-800 hover:bg-zinc-700 text-xs font-medium text-zinc-100 border border-zinc-700">
+                Play Synced
+              </button>
+              <label class="flex items-center gap-1.5 text-xs text-zinc-400 cursor-pointer">
+                <input type="checkbox" id="chk-sync" checked class="rounded bg-zinc-950 border-zinc-700 accent-emerald-500" />
+                Lock Playback Sync
+              </label>
+              <input id="sync-scrubber" type="range" min="0" max="100" step="0.1" value="0"
+                oninput="seekSynced(this.value)"
+                class="flex-1 accent-emerald-500 cursor-pointer" />
+              <span id="sync-time" class="text-xs font-mono text-zinc-400 w-28 text-right">00:00 / 00:00</span>
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab Content: Script Inspector -->
+        <div id="tab-script" class="hidden flex-1 flex flex-col min-h-0">
+          <div class="px-5 py-2.5 border-b border-zinc-800 bg-zinc-900/30 flex items-center justify-between shrink-0">
+            <div class="text-xs text-zinc-400">
+              Edit speaker IDs, character names, or English lines below, then synthesize directly without re-running Demucs/OCR.
+            </div>
+            <div class="flex items-center gap-2">
+              <button id="btn-save-script" onclick="saveScript(false)" disabled
+                class="px-3 py-1.5 rounded text-xs font-medium border border-zinc-700 bg-zinc-800 hover:bg-zinc-700 text-zinc-200 disabled:opacity-40 transition">
+                Save Script
+              </button>
+              <button id="btn-save-synth" onclick="saveScript(true)" disabled
+                class="px-3 py-1.5 rounded text-xs font-medium bg-emerald-600 hover:bg-emerald-500 text-white disabled:opacity-40 transition">
+                Save &amp; Synthesize
+              </button>
+            </div>
+          </div>
+
+          <div id="script-lines-container" class="flex-1 overflow-y-auto p-4 space-y-2">
+            <div class="text-xs text-zinc-500 text-center py-12">
+              No extracted script loaded. Select a video or run "Extract Script Only".
+            </div>
+          </div>
+        </div>
+
+        <!-- Tab Content: Job History (SQLite) -->
+        <div id="tab-history" class="hidden flex-1 flex flex-col min-h-0 overflow-y-auto p-4">
+          <div class="flex items-center justify-between mb-3">
+            <span class="text-xs font-semibold uppercase tracking-wider text-zinc-400">Persisted Job History (SQLite)</span>
+            <button onclick="loadJobHistory()" class="text-xs text-zinc-400 hover:text-zinc-100 px-2 py-1 rounded border border-zinc-800">Refresh</button>
+          </div>
+          <div id="history-container" class="space-y-2">
+            <div class="text-xs text-zinc-500 text-center py-12">No jobs recorded yet.</div>
+          </div>
+        </div>
+
+      </main>
+    </div>
+  </div>
+
+  <script>
+    const state = {
+      user: null,
+      modulesReady: false,
+      systemStatus: null,
+      videos: [],
+      selectedVideo: null,
+      mode: 'preview_60s',
+      scriptSource: 'auto',
+      layout: 'side',
+      abTarget: 'dubbed',
+      activeTab: 'player',
+      jobStatus: 'idle',
+      setupState: 'idle',
+      healthFailCount: 0,
+      healthTimerHandle: null,
+      elapsedBase: 0,
+      timerHandle: null,
+      pollHandle: null,
+      setupPollHandle: null,
+      cmdTimerHandle: null,
+      lastLogId: -1,
+      seenLogIds: new Set(),
+      lastSetupLogId: -1,
+      seenSetupLogIds: new Set(),
+      stageTimings: {},
+      scriptDoc: null,
+      sseSource: null,
+      toastTimer: null,
+      // Persistent multi-process terminal sessions
+      terminalSessions: [],
+      nextSessionNum: 1,
+      activeSessionKey: null,
+    };
+
+    // -----------------------------------------------------------------------
+    // Toast & Auth Boot
+    // -----------------------------------------------------------------------
+    function showToast(message, type = 'info') {
+      const el = document.getElementById('toast-banner');
+      const styles = {
+        info: 'bg-zinc-900 border-zinc-700 text-zinc-200',
+        success: 'bg-emerald-950/90 border-emerald-700 text-emerald-200',
+        warn: 'bg-amber-950/90 border-amber-700 text-amber-200',
+        error: 'bg-red-950/90 border-red-700 text-red-200',
+      };
+      el.className = `fixed top-16 right-4 z-50 max-w-md px-3.5 py-2.5 rounded-md border text-xs font-medium shadow-lg transition-all ${styles[type] || styles.info}`;
+      el.textContent = message;
+      el.classList.remove('hidden');
+      if (state.toastTimer) clearTimeout(state.toastTimer);
+      state.toastTimer = setTimeout(() => el.classList.add('hidden'), 4500);
+    }
+
+    window.addEventListener('DOMContentLoaded', () => {
+      checkAuth();
+      setupVideoSync();
+    });
+
+    async function checkAuth() {
+      try {
+        const res = await fetch('/api/auth/me');
+        if (!res.ok) { showLanding(); return; }
+        const data = await res.json();
+        enterStudio(data.user);
+      } catch (_) {
+        showLanding();
+      }
+    }
+
+    function showLanding() {
+      state.user = null;
+      if (state.sseSource) { state.sseSource.close(); state.sseSource = null; }
+      stopPolling();
+      stopSetupPolling();
+      stopHealthHeartbeat();
+      document.getElementById('view-studio').classList.add('hidden');
+      document.getElementById('view-landing').classList.remove('hidden');
+    }
+
+    function enterStudio(user) {
+      state.user = user;
+      document.getElementById('user-pill').textContent = `${user.username} (${user.role})`;
+      document.getElementById('view-landing').classList.add('hidden');
+      document.getElementById('view-studio').classList.remove('hidden');
+      startHealthHeartbeat();
+      pollSystemStatus();
+      loadVideos();
+      pollJobStatus();
+      loadJobHistory();
+      connectSSE();
+    }
+
+    // -----------------------------------------------------------------------
+    // Live Colab Runtime Heartbeat Monitor (/api/health)
+    // -----------------------------------------------------------------------
+    function startHealthHeartbeat() {
+      stopHealthHeartbeat();
+      pingRuntimeHealth();
+    }
+
+    function stopHealthHeartbeat() {
+      if (state.healthTimerHandle) {
+        clearTimeout(state.healthTimerHandle);
+        state.healthTimerHandle = null;
+      }
+    }
+
+    function scheduleNextHealthPing() {
+      stopHealthHeartbeat();
+      const active = state.jobStatus === 'running' || state.setupState === 'running';
+      state.healthTimerHandle = setTimeout(pingRuntimeHealth, active ? 2000 : 4000);
+    }
+
+    async function pingRuntimeHealth() {
+      const badge = document.getElementById('runtime-badge');
+      const dot = document.getElementById('runtime-dot');
+      const text = document.getElementById('runtime-text');
+      const banner = document.getElementById('runtime-disconnect-banner');
+
+      try {
+        const controller = new AbortController();
+        const tid = setTimeout(() => controller.abort(), 3000);
+        const res = await fetch('/api/health', { signal: controller.signal, cache: 'no-store' });
+        clearTimeout(tid);
+
+        if (res.status === 502 || res.status === 503 || res.status === 504 || !res.ok) {
+          throw new Error(`HTTP ${res.status}`);
+        }
+        const data = await res.json();
+        state.healthFailCount = 0;
+        banner.classList.add('hidden');
+        badge.className = 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-emerald-800/70 bg-emerald-950/50 text-[10px] font-mono text-emerald-300 shrink-0';
+        dot.className = 'w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse';
+        const gpuLbl = data.cuda_available && data.gpu ? ` (${data.gpu})` : '';
+        text.textContent = `Runtime Connected${gpuLbl}`;
+      } catch (_) {
+        state.healthFailCount += 1;
+        if (state.healthFailCount === 1) {
+          badge.className = 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-amber-800/70 bg-amber-950/50 text-[10px] font-mono text-amber-300 shrink-0';
+          dot.className = 'w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse';
+          text.textContent = 'Reconnecting...';
+        } else {
+          badge.className = 'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-full border border-red-800/70 bg-red-950/60 text-[10px] font-mono text-red-300 shrink-0';
+          dot.className = 'w-1.5 h-1.5 rounded-full bg-red-500';
+          text.textContent = 'Runtime Disconnected';
+          banner.classList.remove('hidden');
+
+          // Cleanly stop stuck timers/spinners if runtime dropped mid-job
+          if (state.timerHandle) { clearInterval(state.timerHandle); state.timerHandle = null; }
+          if (state.cmdTimerHandle) { clearInterval(state.cmdTimerHandle); state.cmdTimerHandle = null; }
+          if (state.jobStatus === 'running') {
+            state.jobStatus = 'failed';
+            updateActionButtons(false);
+            updateCmdStatusBar('failed', 'Colab runtime disconnected', state.elapsedBase, state.stageTimings);
+          }
+        }
+      } finally {
+        if (state.user) scheduleNextHealthPing();
+      }
+    }
+
+    function switchAuthTab(tab) {
+      const isLogin = tab === 'login';
+      document.getElementById('form-login').classList.toggle('hidden', !isLogin);
+      document.getElementById('form-register').classList.toggle('hidden', isLogin);
+      document.getElementById('auth-error').classList.add('hidden');
+      document.getElementById('auth-tab-login').className = isLogin
+        ? 'flex-1 py-1.5 rounded bg-zinc-800 text-zinc-100 font-medium transition'
+        : 'flex-1 py-1.5 rounded text-zinc-400 hover:text-zinc-200 font-medium transition';
+      document.getElementById('auth-tab-register').className = !isLogin
+        ? 'flex-1 py-1.5 rounded bg-zinc-800 text-zinc-100 font-medium transition'
+        : 'flex-1 py-1.5 rounded text-zinc-400 hover:text-zinc-200 font-medium transition';
+    }
+
+    function showAuthError(msg) {
+      const el = document.getElementById('auth-error');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+    }
+
+    async function handleLogin(e) {
+      e.preventDefault();
+      document.getElementById('auth-error').classList.add('hidden');
+      const res = await fetch('/api/auth/login', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username_or_email: document.getElementById('login-ident').value,
+          password: document.getElementById('login-password').value,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showAuthError(data.detail || 'Sign in failed.'); return; }
+      enterStudio(data.user);
+    }
+
+    async function handleRegister(e) {
+      e.preventDefault();
+      document.getElementById('auth-error').classList.add('hidden');
+      const res = await fetch('/api/auth/register', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          username: document.getElementById('reg-username').value,
+          email: document.getElementById('reg-email').value,
+          password: document.getElementById('reg-password').value,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showAuthError(data.detail || 'Registration failed.'); return; }
+      enterStudio(data.user);
+    }
+
+    async function handleDemoLogin() {
+      document.getElementById('auth-error').classList.add('hidden');
+      const res = await fetch('/api/auth/demo-login', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) { showAuthError(data.detail || 'Demo login failed.'); return; }
+      enterStudio(data.user);
+    }
+
+    async function handleLogout() {
+      await fetch('/api/auth/logout', { method: 'POST' });
+      showLanding();
+    }
+
+    // -----------------------------------------------------------------------
+    // Persistent Multi-Process Terminal & Live Command Status Bar
+    // -----------------------------------------------------------------------
+    function ensureTerminalSession(key, title) {
+      let sess = state.terminalSessions.find(s => s.key === key);
+      if (!sess) {
+        state.terminalSessions.forEach(s => { s.expanded = false; });
+        sess = {
+          num: state.nextSessionNum++,
+          key,
+          title,
+          status: 'running',
+          startedAtStr: new Date().toLocaleTimeString(),
+          startedMs: Date.now(),
+          elapsedS: 0,
+          stageTimings: {},
+          expanded: true,
+          lines: [],
+        };
+        state.terminalSessions.push(sess);
+        state.activeSessionKey = key;
+        renderTerminalSessions();
+      }
+      return sess;
+    }
+
+    function appendLineToSession(key, line) {
+      let sess = state.terminalSessions.find(s => s.key === key);
+      if (!sess) {
+        sess = ensureTerminalSession(key, key.startsWith('setup') ? 'Module Setup (4 Phases)' : 'Dubbing Pipeline');
+      }
+      sess.lines.push(line);
+      const pre = document.getElementById(`term-pre-${sess.num}`);
+      if (pre) {
+        pre.textContent += line + '\n';
+        pre.scrollTop = pre.scrollHeight;
+      } else {
+        renderTerminalSessions();
+      }
+    }
+
+    function toggleSessionBlock(num) {
+      const sess = state.terminalSessions.find(s => s.num === num);
+      if (!sess) return;
+      sess.expanded = !sess.expanded;
+      renderTerminalSessions();
+    }
+
+    function renderTerminalSessions() {
+      const container = document.getElementById('terminal-sessions');
+      if (state.terminalSessions.length === 0) {
+        container.innerHTML = `<div class="text-[11px] font-mono text-zinc-600 px-2 py-3 text-center">No process sessions recorded yet.</div>`;
+        return;
+      }
+      container.innerHTML = '';
+      state.terminalSessions.forEach((sess) => {
+        const wrap = document.createElement('div');
+        wrap.className = 'border border-zinc-800 rounded bg-zinc-900/40 overflow-hidden';
+
+        const statusColors = {
+          running: 'bg-emerald-950/70 text-emerald-300 border-emerald-800',
+          completed: 'bg-emerald-950/60 text-emerald-400 border-emerald-800/70',
+          failed: 'bg-red-950/70 text-red-300 border-red-800',
+          cancelled: 'bg-amber-950/70 text-amber-300 border-amber-800',
+        };
+        const badgeCls = statusColors[sess.status] || 'bg-zinc-800 text-zinc-400 border-zinc-700';
+
+        const header = document.createElement('button');
+        header.type = 'button';
+        header.onclick = () => toggleSessionBlock(sess.num);
+        header.className = 'w-full px-3 py-1.5 flex items-center justify-between gap-2 text-left text-[11px] font-mono bg-zinc-900/70 hover:bg-zinc-900 transition';
+        header.innerHTML = `
+          <div class="flex items-center gap-2 min-w-0">
+            <span class="text-zinc-500">${sess.expanded ? '▼' : '▶'}</span>
+            <span class="text-zinc-200 font-semibold">#${sess.num} ${escapeHtml(sess.title)}</span>
+            <span class="px-1.5 py-0.2 rounded text-[9px] uppercase border ${badgeCls}">${escapeHtml(sess.status)}</span>
+          </div>
+          <div class="flex items-center gap-3 text-zinc-500 shrink-0">
+            <span>${escapeHtml(sess.startedAtStr)}</span>
+            <span>${formatDur(sess.elapsedS || 0)}</span>
+          </div>
+        `;
+        wrap.appendChild(header);
+
+        if (sess.expanded) {
+          const pre = document.createElement('pre');
+          pre.id = `term-pre-${sess.num}`;
+          pre.className = 'max-h-40 overflow-y-auto p-2.5 text-[11px] font-mono text-zinc-300 leading-relaxed whitespace-pre-wrap select-text bg-zinc-950';
+          pre.textContent = sess.lines.length > 0 ? sess.lines.join('\n') + '\n' : '(waiting for output...)\n';
+          wrap.appendChild(pre);
+          requestAnimationFrame(() => { pre.scrollTop = pre.scrollHeight; });
+        }
+        container.appendChild(wrap);
+      });
+    }
+
+    function updateCmdStatusBar(mode, text, elapsedSec, timings) {
+      const dot = document.getElementById('cmd-dot');
+      const statusText = document.getElementById('cmd-status-text');
+      const timerEl = document.getElementById('cmd-timer');
+
+      if (state.cmdTimerHandle) { clearInterval(state.cmdTimerHandle); state.cmdTimerHandle = null; }
+
+      if (mode === 'running') {
+        dot.className = 'w-2 h-2 rounded-full bg-emerald-400 animate-pulse shrink-0';
+        statusText.className = 'text-emerald-300 truncate';
+        statusText.textContent = `COMMAND RUNNING: ${text}`;
+        const startMark = Date.now() - (elapsedSec || 0) * 1000;
+        const tick = () => { timerEl.textContent = formatDur((Date.now() - startMark) / 1000); };
+        tick();
+        state.cmdTimerHandle = setInterval(tick, 500);
+      } else if (mode === 'completed') {
+        dot.className = 'w-2 h-2 rounded-full bg-emerald-500 shrink-0';
+        statusText.className = 'text-emerald-400 truncate';
+        const phaseSummary = formatTimingSummary(timings);
+        statusText.textContent = `COMPLETED in ${formatDur(elapsedSec || 0)}${phaseSummary ? ` — ${phaseSummary}` : ''}`;
+        timerEl.textContent = formatDur(elapsedSec || 0);
+      } else if (mode === 'failed') {
+        dot.className = 'w-2 h-2 rounded-full bg-red-500 shrink-0';
+        statusText.className = 'text-red-400 truncate';
+        statusText.textContent = `FAILED at ${formatDur(elapsedSec || 0)} — ${text}`;
+        timerEl.textContent = formatDur(elapsedSec || 0);
+      } else {
+        dot.className = 'w-2 h-2 rounded-full bg-zinc-600 shrink-0';
+        statusText.className = 'text-zinc-400 truncate';
+        statusText.textContent = text || 'IDLE — Waiting for command';
+        timerEl.textContent = '00:00';
+      }
+    }
+
+    function formatTimingSummary(timings) {
+      if (!timings || typeof timings !== 'object') return '';
+      const parts = ['1', '2', '3', '4', '5', '6']
+        .filter(k => typeof timings[k] === 'number')
+        .map(k => `Stage ${k}: ${formatDur(timings[k])}`);
+      return parts.join(' | ');
+    }
+
+    // -----------------------------------------------------------------------
+    // Dynamic Local Environment & Drive Workspace State
+    // -----------------------------------------------------------------------
+    async function pollSystemStatus() {
+      try {
+        const res = await fetch(`/api/system/status?since=${state.lastSetupLogId}`);
+        if (res.status === 401) { showLanding(); return; }
+        if (!res.ok) return;
+        const sys = await res.json();
+        applySystemStatus(sys);
+      } catch (_) {}
+    }
+
+    function startSetupPolling() {
+      if (state.setupPollHandle) return;
+      state.setupPollHandle = setInterval(pollSystemStatus, 1500);
+    }
+
+    function stopSetupPolling() {
+      if (state.setupPollHandle) {
+        clearInterval(state.setupPollHandle);
+        state.setupPollHandle = null;
+      }
+    }
+
+    function applySystemStatus(sys) {
+      state.systemStatus = sys;
+      state.modulesReady = !!sys.modules_ready;
+      state.setupState = sys.setup_state || 'idle';
+      updateActionButtons(state.jobStatus === 'running');
+
+      const lockedEl = document.getElementById('env-locked');
+      const readyEl = document.getElementById('env-ready');
+
+      if (!sys.modules_ready) {
+        lockedEl.classList.remove('hidden');
+        readyEl.classList.add('hidden');
+
+        const dlBtn = document.getElementById('btn-download-modules');
+        const progWrap = document.getElementById('setup-progress-wrap');
+        if (sys.setup_state === 'running') {
+          dlBtn.disabled = true;
+          dlBtn.textContent = 'Provisioning...';
+          progWrap.classList.remove('hidden');
+          document.getElementById('log-drawer').classList.remove('hidden');
+          document.getElementById('setup-phase-label').textContent =
+            `Phase ${sys.setup_phase}/${sys.setup_total_phases} — ${sys.setup_label}${sys.setup_detail ? ` (${sys.setup_detail})` : ''}`;
+          document.getElementById('setup-percent-label').textContent = `${sys.setup_percent}%`;
+          document.getElementById('setup-progress-bar').style.width = `${sys.setup_percent}%`;
+
+          const sess = ensureTerminalSession('setup_latest', 'Module Setup (4 Phases)');
+          sess.status = 'running';
+          sess.elapsedS = sys.setup_elapsed_s || 0;
+          if (state.jobStatus !== 'running') {
+            updateCmdStatusBar('running', `Module Setup — Phase ${sys.setup_phase}/4 (${sys.setup_label})`, sys.setup_elapsed_s || 0, null);
+          }
+          startSetupPolling();
+        } else {
+          dlBtn.disabled = false;
+          dlBtn.textContent = 'Download Essential Modules';
+          if (sys.setup_state === 'failed') {
+            progWrap.classList.remove('hidden');
+            document.getElementById('setup-phase-label').textContent = `Setup Failed — ${sys.setup_detail}`;
+            const sess = state.terminalSessions.find(s => s.key === 'setup_latest');
+            if (sess && sess.status === 'running') {
+              sess.status = 'failed';
+              sess.elapsedS = sys.setup_elapsed_s || 0;
+              renderTerminalSessions();
+              if (state.jobStatus !== 'running') updateCmdStatusBar('failed', sys.setup_detail, sess.elapsedS, null);
+            }
+          } else {
+            progWrap.classList.add('hidden');
+          }
+          stopSetupPolling();
+        }
+      } else {
+        lockedEl.classList.add('hidden');
+        readyEl.classList.remove('hidden');
+        const driveBadge = document.getElementById('drive-workspace-badge');
+        driveBadge.textContent = sys.drive_mounted
+          ? 'Drive Connected: DB, Inputs & Outputs'
+          : 'Local Workspace Mode (Drive Not Mounted)';
+
+        const sess = state.terminalSessions.find(s => s.key === 'setup_latest');
+        if (sess && sess.status === 'running') {
+          sess.status = 'completed';
+          sess.elapsedS = sys.setup_elapsed_s || 0;
+          renderTerminalSessions();
+          if (state.jobStatus !== 'running') updateCmdStatusBar('completed', 'Module Setup', sess.elapsedS, null);
+        }
+        stopSetupPolling();
+      }
+
+      if (Array.isArray(sys.setup_logs) && sys.setup_logs.length > 0) {
+        sys.setup_logs.forEach((entry) => {
+          if (!state.seenSetupLogIds.has(entry.id)) {
+            state.seenSetupLogIds.add(entry.id);
+            if (entry.id > state.lastSetupLogId) state.lastSetupLogId = entry.id;
+            appendLineToSession('setup_latest', entry.line);
+          }
+        });
+      }
+    }
+
+    async function downloadModules() {
+      state.lastSetupLogId = -1;
+      state.seenSetupLogIds.clear();
+      ensureTerminalSession('setup_latest', 'Module Setup (4 Phases)');
+      document.getElementById('log-drawer').classList.remove('hidden');
+      const res = await fetch('/api/system/download-modules', { method: 'POST' });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        showToast(data.detail || 'Failed to start module download.', 'error');
+        return;
+      }
+      applySystemStatus(data);
+      startSetupPolling();
+    }
+
+    // -----------------------------------------------------------------------
+    // SSE & 1.5s Polling Fallback for Pipeline Jobs
+    // -----------------------------------------------------------------------
+    function connectSSE() {
+      if (state.sseSource) state.sseSource.close();
+      const es = new EventSource('/api/jobs/stream');
+      state.sseSource = es;
+      const dot = document.getElementById('sse-dot');
+
+      es.onopen = () => { dot.className = 'w-2.5 h-2.5 rounded-full bg-emerald-500 shrink-0'; };
+      es.onerror = () => { dot.className = 'w-2.5 h-2.5 rounded-full bg-amber-500 shrink-0'; };
+      es.addEventListener('status', (e) => applyJobSnapshot(JSON.parse(e.data)));
+      es.addEventListener('progress', (e) => applyProgress(JSON.parse(e.data)));
+      es.addEventListener('log', (e) => {
+        const entry = JSON.parse(e.data);
+        if (typeof entry === 'string') appendLineToSession(state.activeSessionKey || 'dub_latest', entry);
+        else appendJobLogEntry(entry);
+      });
+    }
+
+    function startPolling() {
+      if (state.pollHandle) return;
+      state.pollHandle = setInterval(pollJobStatus, 1500);
+    }
+
+    function stopPolling() {
+      if (state.pollHandle) {
+        clearInterval(state.pollHandle);
+        state.pollHandle = null;
+      }
+    }
+
+    async function pollJobStatus() {
+      try {
+        const res = await fetch(`/api/jobs/status?since=${state.lastLogId}`);
+        if (res.status === 401) { showLanding(); return; }
+        if (!res.ok) return;
+        const snap = await res.json();
+        applyJobSnapshot(snap);
+      } catch (_) {}
+    }
+
+    function currentDubSessionKey(snap) {
+      if (snap?.db_job_id) return `dub_${snap.db_job_id}`;
+      return state.activeSessionKey && state.activeSessionKey.startsWith('dub_') ? state.activeSessionKey : 'dub_latest';
+    }
+
+    function applyJobSnapshot(snap) {
+      const prevStatus = state.jobStatus;
+      state.jobStatus = snap.status;
+
+      const badge = document.getElementById('job-status-badge');
+      badge.textContent = snap.status.toUpperCase();
+      const badgeStyles = {
+        idle: 'bg-zinc-800 text-zinc-400 border-zinc-700',
+        running: 'bg-emerald-950/60 text-emerald-300 border-emerald-800',
+        completed: 'bg-emerald-950/60 text-emerald-400 border-emerald-700',
+        failed: 'bg-red-950/60 text-red-300 border-red-800',
+        cancelled: 'bg-amber-950/60 text-amber-300 border-amber-800',
+      };
+      badge.className = `px-2 py-0.5 rounded text-[11px] font-mono uppercase border shrink-0 ${badgeStyles[snap.status] || badgeStyles.idle}`;
+
+      const isRunning = snap.status === 'running';
+      updateActionButtons(isRunning);
+      if (isRunning) startPolling(); else stopPolling();
+
+      if (snap.stage_timings && typeof snap.stage_timings === 'object') {
+        state.stageTimings = snap.stage_timings;
+      }
+      if (snap.progress) applyProgress(snap.progress);
+      updateTopStatusBar(snap);
+
+      const sKey = currentDubSessionKey(snap);
+      if (isRunning || (Array.isArray(snap.logs) && snap.logs.length > 0)) {
+        const fname = snap.video_path ? snap.video_path.split(/[\\/]/).pop() : (state.selectedVideo?.filename || 'video');
+        const sess = ensureTerminalSession(sKey, `Dubbing: ${fname} (${snap.mode}, ${snap.script_source})`);
+        sess.status = snap.status === 'idle' ? sess.status : snap.status;
+        sess.elapsedS = snap.elapsed_s || sess.elapsedS;
+        sess.stageTimings = snap.stage_timings || sess.stageTimings;
+        state.activeSessionKey = sKey;
+      }
+
+      if (Array.isArray(snap.logs)) {
+        snap.logs.forEach((entry) => {
+          if (typeof entry === 'string') appendLineToSession(sKey, entry);
+          else appendJobLogEntry(entry, sKey);
+        });
+      }
+
+      if (state.timerHandle) { clearInterval(state.timerHandle); state.timerHandle = null; }
+      state.elapsedBase = snap.elapsed_s || 0;
+      renderTimer(state.elapsedBase);
+      if (isRunning) {
+        const startMark = Date.now() - state.elapsedBase * 1000;
+        state.timerHandle = setInterval(() => renderTimer((Date.now() - startMark) / 1000), 500);
+        const st = snap.stage || snap.progress?.stage || 1;
+        const stLabel = snap.stage_label || snap.progress?.label || 'Running';
+        updateCmdStatusBar('running', `Stage ${st}/6: ${stLabel}`, state.elapsedBase, state.stageTimings);
+      }
+
+      if (snap.status === 'completed' && prevStatus !== 'completed') {
+        const sess = state.terminalSessions.find(s => s.key === sKey);
+        if (sess) { sess.status = 'completed'; sess.elapsedS = snap.elapsed_s || 0; sess.stageTimings = state.stageTimings; renderTerminalSessions(); }
+        updateCmdStatusBar('completed', 'Dubbing complete', snap.elapsed_s || 0, state.stageTimings);
+        showToast('Dubbing complete! Loading output video and script...', 'success');
+        handleJobCompleted(snap);
+        loadJobHistory();
+      } else if (snap.status === 'failed' && prevStatus === 'running') {
+        const sess = state.terminalSessions.find(s => s.key === sKey);
+        if (sess) { sess.status = 'failed'; sess.elapsedS = snap.elapsed_s || 0; renderTerminalSessions(); }
+        updateCmdStatusBar('failed', snap.detail || 'Pipeline error', snap.elapsed_s || 0, state.stageTimings);
+        showToast('Pipeline failed. Check terminal logs for details.', 'error');
+        loadJobHistory();
+      }
+    }
+
+    function appendJobLogEntry(entry, sKeyOverride) {
+      if (!entry || typeof entry.id !== 'number') return;
+      if (state.seenLogIds.has(entry.id)) return;
+      state.seenLogIds.add(entry.id);
+      if (entry.id > state.lastLogId) state.lastLogId = entry.id;
+      appendLineToSession(sKeyOverride || state.activeSessionKey || 'dub_latest', entry.line);
+    }
+
+    function updateActionButtons(isRunning) {
+      const btnCancel = document.getElementById('btn-cancel');
+      const btnRun = document.getElementById('btn-run');
+      const btnExtract = document.getElementById('btn-extract');
+      const gated = !state.modulesReady;
+
+      btnCancel.disabled = !isRunning;
+      btnRun.disabled = gated || isRunning || !state.selectedVideo;
+      btnExtract.disabled = gated || isRunning || !state.selectedVideo;
+      btnRun.textContent = isRunning ? 'Running...' : 'Run Full Pipeline';
+    }
+
+    function updateTopStatusBar(snap) {
+      const label = document.getElementById('selected-video-label');
+      if (state.jobStatus === 'running') {
+        const fname = snap?.video_path ? snap.video_path.split(/[\\/]/).pop() : (state.selectedVideo?.filename || 'video');
+        const st = snap?.stage || snap?.progress?.stage || 1;
+        const stLabel = snap?.stage_label || snap?.progress?.label || 'Running';
+        const detail = snap?.detail || snap?.progress?.detail || '';
+        label.textContent = `Running: ${fname} — Stage ${st}/6: ${stLabel}${detail ? ` (${detail})` : ''}`;
+      } else if (state.selectedVideo) {
+        const modeText = state.mode === 'preview_60s' ? '60s Preview' : 'Full Video';
+        label.textContent = `Selected: ${state.selectedVideo.filename} — Ready (${modeText}, ${state.scriptSource})`;
+      } else {
+        label.textContent = 'No video selected';
+      }
+    }
+
+    async function handleJobCompleted(snap) {
+      await Promise.all([loadVideos(), fetch('/api/outputs').catch(() => null)]);
+      const targetStem = snap.video_stem || state.selectedVideo?.video_stem;
+      if (targetStem) {
+        const matched = state.videos.find(v => v.video_stem === targetStem || v.full_path === snap.video_path);
+        if (matched) {
+          if (snap.output_video_path) {
+            if (snap.mode === 'preview_60s') matched.preview_dub_path = snap.output_video_path;
+            else matched.full_dub_path = snap.output_video_path;
+            matched.dubbed_exists = true;
+          }
+          selectVideo(matched, false, true);
+        } else if (snap.output_video_path) {
+          loadDubbedVideoSrc(snap.output_video_path, true);
+          loadScript(targetStem);
+        }
+      }
+    }
+
+    function applyProgress(prog) {
+      const pct = prog.percent ?? 0;
+      document.getElementById('progress-bar').style.width = `${pct}%`;
+      document.getElementById('job-percent').textContent = `${pct}%`;
+      if (prog.detail) document.getElementById('job-detail').textContent = prog.detail;
+
+      const counter = document.getElementById('job-counter');
+      if (prog.total > 0 && prog.stage === 5) {
+        counter.textContent = `[${prog.current}/${prog.total}]`;
+        counter.classList.remove('hidden');
+      } else {
+        counter.classList.add('hidden');
+      }
+
+      if (state.jobStatus === 'running') {
+        const fname = state.selectedVideo?.filename || 'video';
+        document.getElementById('selected-video-label').textContent =
+          `Running: ${fname} — Stage ${prog.stage || 1}/6: ${prog.label || 'Working'}${prog.detail ? ` (${prog.detail})` : ''}`;
+      }
+
+      if (prog.stage_timings && typeof prog.stage_timings === 'object') {
+        state.stageTimings = prog.stage_timings;
+      }
+
+      const curStage = prog.stage || 0;
+      document.querySelectorAll('#stepper .step-item').forEach((el) => {
+        const s = parseInt(el.dataset.stage, 10);
+        const badge = el.querySelector('.step-time');
+        const timed = state.stageTimings ? state.stageTimings[String(s)] : undefined;
+
+        if (state.jobStatus === 'completed' || s < curStage) {
+          el.className = 'step-item border border-emerald-800/70 bg-emerald-950/30 rounded px-2.5 py-1.5 text-xs';
+          if (badge) badge.textContent = typeof timed === 'number' ? `Done (${formatDur(timed)})` : 'Done';
+        } else if (s === curStage && state.jobStatus === 'running') {
+          el.className = 'step-item border border-emerald-500 bg-zinc-900 rounded px-2.5 py-1.5 text-xs';
+          if (badge) badge.textContent = `Running — ${pct}%`;
+        } else {
+          el.className = 'step-item border border-zinc-800 bg-zinc-900/60 rounded px-2.5 py-1.5 text-xs';
+          if (badge) badge.textContent = 'Pending';
+        }
+      });
+    }
+
+    function formatDur(sec) {
+      if (typeof sec !== 'number' || !isFinite(sec)) return '0.0s';
+      if (sec >= 60) {
+        const m = Math.floor(sec / 60);
+        const s = Math.round(sec % 60);
+        return `${m}m ${String(s).padStart(2, '0')}s`;
+      }
+      return `${sec.toFixed(1)}s`;
+    }
+
+    function updateStage3Label() {}
+
+    function renderTimer(sec) {
+      const m = Math.floor(sec / 60);
+      const s = Math.floor(sec % 60);
+      document.getElementById('job-timer').textContent = `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+    }
+
+    function toggleLogDrawer() { document.getElementById('log-drawer').classList.toggle('hidden'); }
+
+    async function copyLogs() {
+      const btn = document.getElementById('btn-copy-logs');
+      const header = [
+        '=== AI DUBBING STUDIO MULTI-PROCESS DEBUG REPORT ===',
+        `User: ${state.user ? state.user.username : 'Unknown'}`,
+        `Selected Video: ${state.selectedVideo ? state.selectedVideo.relative_path : 'None'}`,
+        `Modules Ready: ${state.modulesReady}`,
+        `Sessions Recorded: ${state.terminalSessions.length}`,
+        '',
+      ];
+      const body = state.terminalSessions.map((sess) => {
+        const timings = formatTimingSummary(sess.stageTimings);
+        return [
+          `--- SESSION #${sess.num}: ${sess.title} [${sess.status.toUpperCase()}] (${sess.startedAtStr}, ${formatDur(sess.elapsedS || 0)}) ---`,
+          ...(timings ? [`Timings: ${timings}`] : []),
+          ...(sess.lines.length > 0 ? sess.lines : ['(no output)']),
+          '',
+        ].join('\n');
+      });
+      const report = [...header, ...body].join('\n');
+
+      try {
+        await navigator.clipboard.writeText(report);
+        btn.textContent = 'Copied!';
+        btn.classList.add('text-emerald-400');
+        setTimeout(() => { btn.textContent = 'Copy Logs'; btn.classList.remove('text-emerald-400'); }, 2000);
+      } catch (err) {
+        showToast('Clipboard copy failed: ' + err, 'error');
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Media Library & Job History
+    // -----------------------------------------------------------------------
+    async function loadVideos() {
+      try {
+        const res = await fetch('/api/videos');
+        if (res.status === 401) { showLanding(); return; }
+        const data = await res.json();
+        state.videos = data.videos || [];
+        renderVideoList();
+      } catch (err) {
+        document.getElementById('video-list').innerHTML = `<div class="text-xs text-red-400 p-3">Failed to load videos: ${err}</div>`;
+      }
+    }
+
+    function renderVideoList() {
+      const q = document.getElementById('video-search').value.trim().toLowerCase();
+      const container = document.getElementById('video-list');
+      const filtered = state.videos.filter(v => v.relative_path.toLowerCase().includes(q));
+      if (filtered.length === 0) {
+        container.innerHTML = `<div class="text-xs text-zinc-500 p-4 text-center">No videos found in Drive /AI</div>`;
+        return;
+      }
+
+      container.innerHTML = '';
+      filtered.forEach((v) => {
+        const isSelected = state.selectedVideo && state.selectedVideo.full_path === v.full_path;
+        const btn = document.createElement('button');
+        btn.onclick = () => selectVideo(v);
+        btn.className = isSelected
+          ? 'w-full text-left px-2.5 py-2 rounded-md border border-emerald-700/60 border-l-4 border-l-emerald-500 bg-emerald-950/25 text-zinc-100 transition'
+          : 'w-full text-left px-2.5 py-2 rounded-md border border-transparent hover:bg-zinc-900 text-zinc-300 transition';
+
+        const selectedPill = isSelected
+          ? `<span class="px-1.5 py-0.5 rounded text-[9px] font-mono bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">SELECTED</span>`
+          : '';
+        const statusBadge = v.dubbed_exists
+          ? `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-emerald-950/70 text-emerald-400 border border-emerald-800/70">Dubbed</span>`
+          : `<span class="px-1.5 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400 border border-zinc-700">Ready</span>`;
+
+        btn.innerHTML = `
+          <div class="flex items-center justify-between gap-1.5">
+            <span class="text-xs font-medium truncate">${escapeHtml(v.filename)}</span>
+            <div class="flex items-center gap-1 shrink-0">${selectedPill}${statusBadge}</div>
+          </div>
+          <div class="flex items-center justify-between mt-1 text-[11px] font-mono text-zinc-500">
+            <span class="truncate">${escapeHtml(v.relative_path)}</span>
+            <span class="shrink-0 ml-2">${v.size_mb.toFixed(1)} MB</span>
+          </div>
+        `;
+        container.appendChild(btn);
+      });
+    }
+
+    function loadDubbedVideoSrc(dubPath, cacheBust = false) {
+      const dubVid = document.getElementById('vid-dubbed');
+      const dubPlaceholder = document.getElementById('dubbed-placeholder');
+      const dlBtn = document.getElementById('btn-download');
+
+      if (dubPath) {
+        const ts = cacheBust ? `&t=${Date.now()}` : '';
+        dubVid.src = `/api/media/dubbed?path=${encodeURIComponent(dubPath)}${ts}`;
+        dubVid.classList.remove('hidden');
+        dubPlaceholder.classList.add('hidden');
+        dlBtn.href = `/api/media/dubbed?path=${encodeURIComponent(dubPath)}&download=1`;
+        dlBtn.classList.remove('hidden');
+      } else {
+        dubVid.removeAttribute('src');
+        dubVid.load();
+        dubVid.classList.add('hidden');
+        dubPlaceholder.classList.remove('hidden');
+        dlBtn.classList.add('hidden');
+      }
+    }
+
+    function selectVideo(v, preservePlayback = false, cacheBustDub = false) {
+      state.selectedVideo = v;
+      renderVideoList();
+      updateActionButtons(state.jobStatus === 'running');
+      updateTopStatusBar(null);
+
+      document.getElementById('player-empty').classList.add('hidden');
+      document.getElementById('player-stage').classList.remove('hidden');
+
+      const origVid = document.getElementById('vid-original');
+      if (!preservePlayback) origVid.src = `/api/media/original?path=${encodeURIComponent(v.full_path)}`;
+
+      const targetDubPath = state.mode === 'preview_60s'
+        ? (v.preview_dub_path || v.full_dub_path)
+        : (v.full_dub_path || v.preview_dub_path);
+
+      loadDubbedVideoSrc(targetDubPath, cacheBustDub);
+      loadScript(v.video_stem);
+    }
+
+    async function loadJobHistory() {
+      try {
+        const res = await fetch('/api/jobs/history');
+        if (!res.ok) return;
+        const data = await res.json();
+        const jobs = data.jobs || [];
+        const container = document.getElementById('history-container');
+        if (jobs.length === 0) {
+          container.innerHTML = `<div class="text-xs text-zinc-500 text-center py-12">No dubbing jobs recorded yet.</div>`;
+          return;
+        }
+        container.innerHTML = '';
+        jobs.forEach((j) => {
+          const totalSec = Object.values(j.stage_timings || {}).reduce((a, b) => a + (typeof b === 'number' ? b : 0), 0);
+          const card = document.createElement('div');
+          card.className = 'border border-zinc-800 bg-zinc-900/40 rounded-md px-3.5 py-2.5 flex items-center justify-between gap-3 text-xs';
+          card.innerHTML = `
+            <div class="min-w-0">
+              <div class="font-medium text-zinc-200 truncate">${escapeHtml(j.video_name)}</div>
+              <div class="text-[11px] font-mono text-zinc-500 mt-0.5">${escapeHtml(j.mode)} &bull; ${escapeHtml(j.script_source)} &bull; ${j.created_at ? new Date(j.created_at).toLocaleString() : ''}</div>
+            </div>
+            <div class="flex items-center gap-2.5 shrink-0">
+              ${totalSec > 0 ? `<span class="font-mono text-[11px] text-zinc-400">${formatDur(totalSec)}</span>` : ''}
+              <span class="px-2 py-0.5 rounded text-[10px] font-mono uppercase border ${j.status === 'completed' ? 'bg-emerald-950/60 text-emerald-300 border-emerald-800' : 'bg-zinc-800 text-zinc-300 border-zinc-700'}">${escapeHtml(j.status)}</span>
+            </div>
+          `;
+          container.appendChild(card);
+        });
+      } catch (_) {}
+    }
+
+    // -----------------------------------------------------------------------
+    // Job Controls
+    // -----------------------------------------------------------------------
+    function setMode(mode) {
+      state.mode = mode;
+      document.getElementById('mode-preview').className = mode === 'preview_60s'
+        ? 'px-2.5 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition'
+        : 'px-2.5 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition';
+      document.getElementById('mode-full').className = mode === 'full'
+        ? 'px-2.5 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition'
+        : 'px-2.5 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition';
+      updateTopStatusBar(null);
+      if (state.selectedVideo) selectVideo(state.selectedVideo, true);
+    }
+
+    function setScriptSource(src) {
+      state.scriptSource = src;
+      ['auto', 'ocr', 'audio'].forEach((k) => {
+        document.getElementById(`src-${k}`).className = k === src
+          ? 'px-2 py-1 rounded bg-zinc-800 text-zinc-100 font-medium transition'
+          : 'px-2 py-1 rounded text-zinc-400 hover:text-zinc-200 font-medium transition';
+      });
+      updateStage3Label(src);
+      updateTopStatusBar(null);
+    }
+
+    async function startJob(extractOnly, resumeFromScript) {
+      if (!state.selectedVideo || !state.modulesReady) return;
+      state.lastLogId = -1;
+      state.seenLogIds.clear();
+      state.jobStatus = 'running';
+      updateActionButtons(true);
+      document.getElementById('log-drawer').classList.remove('hidden');
+      document.getElementById('job-status-badge').textContent = 'RUNNING';
+      document.getElementById('job-status-badge').className = 'px-2 py-0.5 rounded text-[11px] font-mono uppercase border shrink-0 bg-emerald-950/60 text-emerald-300 border-emerald-800';
+      document.getElementById('job-detail').textContent = `Starting ${extractOnly ? 'script extraction' : 'dubbing pipeline'}...`;
+      updateTopStatusBar({ stage: 1, stage_label: 'Starting', detail: `${state.mode}, ${state.scriptSource}`, video_path: state.selectedVideo.full_path });
+      startPolling();
+
+      try {
+        const res = await fetch('/api/jobs/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            video_path: state.selectedVideo.full_path,
+            mode: state.mode,
+            script_source: state.scriptSource,
+            extract_only: extractOnly,
+            resume_from_script: resumeFromScript,
+          }),
+        });
+        if (res.status === 409) {
+          showToast('A job is already running — synced UI to active job.', 'warn');
+          await pollJobStatus();
+          return;
+        }
+        if (!res.ok) {
+          const err = await res.json().catch(() => ({}));
+          state.jobStatus = 'idle';
+          updateActionButtons(false);
+          stopPolling();
+          showToast(err.detail || 'Failed to start job', 'error');
+          await pollJobStatus();
+          return;
+        }
+        const snap = await res.json();
+        applyJobSnapshot(snap);
+      } catch (e) {
+        state.jobStatus = 'idle';
+        updateActionButtons(false);
+        stopPolling();
+        showToast('Error starting job: ' + e, 'error');
+      }
+    }
+
+    async function cancelJob() {
+      const res = await fetch('/api/jobs/cancel', { method: 'POST' });
+      if (res.ok) {
+        const sess = state.terminalSessions.find(s => s.key === state.activeSessionKey);
+        if (sess && sess.status === 'running') { sess.status = 'cancelled'; renderTerminalSessions(); }
+        updateCmdStatusBar('idle', 'Job cancelled by user.', 0, null);
+        showToast('Job cancelled.', 'warn');
+        await pollJobStatus();
+        loadJobHistory();
+      }
+    }
+
+    // -----------------------------------------------------------------------
+    // Script Inspector
+    // -----------------------------------------------------------------------
+    async function loadScript(stem) {
+      const container = document.getElementById('script-lines-container');
+      const badge = document.getElementById('script-count-badge');
+      try {
+        const res = await fetch(`/api/script/${encodeURIComponent(stem)}`);
+        if (!res.ok) {
+          state.scriptDoc = null;
+          badge.classList.add('hidden');
+          document.getElementById('btn-save-script').disabled = true;
+          document.getElementById('btn-save-synth').disabled = true;
+          container.innerHTML = `<div class="text-xs text-zinc-500 text-center py-12">No extracted script yet for "${escapeHtml(stem)}". Click "Extract Script Only" or run the pipeline.</div>`;
+          return;
+        }
+        state.scriptDoc = await res.json();
+        const lines = state.scriptDoc.lines || [];
+        badge.textContent = lines.length;
+        badge.classList.remove('hidden');
+        document.getElementById('btn-save-script').disabled = false;
+        document.getElementById('btn-save-synth').disabled = false;
+        renderScriptLines();
+      } catch (e) {
+        container.innerHTML = `<div class="text-xs text-red-400 p-4">Error loading script: ${e}</div>`;
+      }
+    }
+
+    function renderScriptLines() {
+      const container = document.getElementById('script-lines-container');
+      const lines = state.scriptDoc?.lines || [];
+      if (lines.length === 0) {
+        container.innerHTML = `<div class="text-xs text-zinc-500 text-center py-12">Script has 0 lines.</div>`;
+        return;
+      }
+
+      container.innerHTML = '';
+      const maxSpk = Math.max(3, ...lines.map(l => parseInt(l.speaker, 10) || 0));
+      lines.forEach((line, idx) => {
+        const curSpk = parseInt(line.speaker, 10) || 0;
+        let spkOptions = '';
+        for (let s = 0; s <= maxSpk; s++) {
+          spkOptions += `<option value="${s}" ${s === curSpk ? 'selected' : ''}>Spk ${s}</option>`;
+        }
+        const row = document.createElement('div');
+        row.className = 'border border-zinc-800 bg-zinc-900/50 rounded-md p-3 flex flex-col gap-2';
+        row.innerHTML = `
+          <div class="flex items-center justify-between gap-3 flex-wrap">
+            <div class="flex items-center gap-2">
+              <span class="text-[11px] font-mono text-zinc-400">[${line.start.toFixed(2)}s - ${line.end.toFixed(2)}s]</span>
+              <select onchange="updateScriptLine(${idx}, 'speaker', parseInt(this.value, 10) || 0)"
+                class="bg-zinc-950 border border-zinc-800 rounded px-2 py-0.5 text-[11px] font-mono text-zinc-100 focus:outline-none focus:border-emerald-600">
+                ${spkOptions}
+              </select>
+              <input type="text" placeholder="Character" value="${escapeAttr(line.character_name || '')}"
+                oninput="updateScriptLine(${idx}, 'character_name', this.value)"
+                class="w-28 bg-zinc-950 border border-zinc-800 rounded px-2 py-0.5 text-[11px] text-zinc-200 placeholder-zinc-600 focus:outline-none focus:border-emerald-600" />
+              <span class="px-2 py-0.5 rounded text-[10px] font-mono bg-zinc-800 text-zinc-400">${escapeHtml(line.tone_tag || 'normal')}</span>
+            </div>
+            <button onclick="jumpVideosTo(${line.start})" class="text-[11px] font-mono text-zinc-400 hover:text-emerald-400">Seek</button>
+          </div>
+          ${line.transcript && line.transcript !== line.english_text
+            ? `<div class="text-[11px] text-zinc-500 font-mono truncate">SRC: ${escapeHtml(line.transcript)}</div>`
+            : ''}
+          <input type="text" value="${escapeAttr(line.english_text)}"
+            oninput="updateScriptLine(${idx}, 'english_text', this.value)"
+            class="w-full bg-zinc-950 border border-zinc-800 rounded px-2.5 py-1.5 text-xs text-zinc-100 focus:outline-none focus:border-emerald-600" />
+        `;
+        container.appendChild(row);
+      });
+    }
+
+    function updateScriptLine(idx, field, val) {
+      if (!state.scriptDoc || !state.scriptDoc.lines[idx]) return;
+      state.scriptDoc.lines[idx][field] = val;
+    }
+
+    async function saveScript(andSynthesize) {
+      if (!state.scriptDoc || !state.selectedVideo) return;
+      const stem = state.selectedVideo.video_stem;
+      const res = await fetch(`/api/script/${encodeURIComponent(stem)}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(state.scriptDoc),
+      });
+      if (!res.ok) { showToast('Failed to save script.', 'error'); return; }
+      if (andSynthesize) await startJob(false, true);
+      else showToast(`Saved ${state.scriptDoc.lines.length} script lines to SQLite & cache.`, 'success');
+    }
+
+    // -----------------------------------------------------------------------
+    // Tabs & Video Sync
+    // -----------------------------------------------------------------------
+    function switchTab(tab) {
+      state.activeTab = tab;
+      document.getElementById('tab-player').classList.toggle('hidden', tab !== 'player');
+      document.getElementById('tab-script').classList.toggle('hidden', tab !== 'script');
+      document.getElementById('tab-history').classList.toggle('hidden', tab !== 'history');
+      document.getElementById('player-toolbar').classList.toggle('hidden', tab !== 'player');
+
+      ['player', 'script', 'history'].forEach((t) => {
+        document.getElementById(`tab-btn-${t}`).className = t === tab
+          ? 'px-3 py-2.5 text-xs font-medium border-b-2 border-emerald-500 text-zinc-100'
+          : 'px-3 py-2.5 text-xs font-medium border-b-2 border-transparent text-zinc-400 hover:text-zinc-200';
+      });
+      if (tab === 'history') loadJobHistory();
+    }
+
+    function setPlayerLayout(layout) {
+      state.layout = layout;
+      const grid = document.getElementById('video-grid');
+      const pOrig = document.getElementById('panel-original');
+      const pDub = document.getElementById('panel-dubbed');
+      const abBtn = document.getElementById('btn-ab-switch');
+
+      document.getElementById('view-side').className = layout === 'side'
+        ? 'px-2 py-0.5 rounded bg-zinc-800 text-zinc-100'
+        : 'px-2 py-0.5 rounded text-zinc-400 hover:text-zinc-200';
+      document.getElementById('view-toggle').className = layout === 'toggle'
+        ? 'px-2 py-0.5 rounded bg-zinc-800 text-zinc-100'
+        : 'px-2 py-0.5 rounded text-zinc-400 hover:text-zinc-200';
+
+      if (layout === 'side') {
+        grid.className = 'grid grid-cols-1 lg:grid-cols-2 gap-4 flex-1 min-h-0';
+        pOrig.classList.remove('hidden');
+        pDub.classList.remove('hidden');
+        abBtn.classList.add('hidden');
+      } else {
+        grid.className = 'grid grid-cols-1 gap-4 flex-1 min-h-0';
+        abBtn.classList.remove('hidden');
+        applyABVisibility();
+      }
+    }
+
+    function toggleABSource() {
+      state.abTarget = state.abTarget === 'dubbed' ? 'original' : 'dubbed';
+      applyABVisibility();
+    }
+
+    function applyABVisibility() {
+      const pOrig = document.getElementById('panel-original');
+      const pDub = document.getElementById('panel-dubbed');
+      const abBtn = document.getElementById('btn-ab-switch');
+      const showDub = state.abTarget === 'dubbed';
+      pDub.classList.toggle('hidden', !showDub);
+      pOrig.classList.toggle('hidden', showDub);
+      abBtn.textContent = showDub ? 'Showing: DUBBED' : 'Showing: ORIGINAL';
+    }
+
+    function muteTrack(which) {
+      const v = document.getElementById(which === 'original' ? 'vid-original' : 'vid-dubbed');
+      const btn = document.getElementById(which === 'original' ? 'mute-orig-btn' : 'mute-dub-btn');
+      v.muted = !v.muted;
+      btn.textContent = v.muted ? 'Audio: MUTED' : 'Audio: ON';
+    }
+
+    function setupVideoSync() {
+      const orig = document.getElementById('vid-original');
+      const dub = document.getElementById('vid-dubbed');
+      const scrubber = document.getElementById('sync-scrubber');
+      const timeLbl = document.getElementById('sync-time');
+
+      const fmt = (t) => {
+        if (!isFinite(t)) return '00:00';
+        const m = Math.floor(t / 60);
+        const s = Math.floor(t % 60);
+        return `${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+      };
+
+      orig.addEventListener('timeupdate', () => {
+        if (orig.duration) {
+          scrubber.max = orig.duration;
+          scrubber.value = orig.currentTime;
+          timeLbl.textContent = `${fmt(orig.currentTime)} / ${fmt(orig.duration)}`;
+        }
+        if (document.getElementById('chk-sync').checked && dub.src && Math.abs(dub.currentTime - orig.currentTime) > 0.35) {
+          dub.currentTime = orig.currentTime;
+        }
+      });
+
+      orig.addEventListener('play', () => {
+        if (document.getElementById('chk-sync').checked && dub.src && dub.paused) {
+          dub.currentTime = orig.currentTime;
+          dub.play().catch(() => {});
+        }
+        document.getElementById('btn-sync-play').textContent = 'Pause Synced';
+      });
+
+      orig.addEventListener('pause', () => {
+        if (document.getElementById('chk-sync').checked && dub.src && !dub.paused) dub.pause();
+        document.getElementById('btn-sync-play').textContent = 'Play Synced';
+      });
+    }
+
+    function toggleSyncedPlay() {
+      const orig = document.getElementById('vid-original');
+      if (orig.paused) orig.play().catch(() => {});
+      else orig.pause();
+    }
+
+    function seekSynced(val) {
+      const t = parseFloat(val);
+      const orig = document.getElementById('vid-original');
+      const dub = document.getElementById('vid-dubbed');
+      orig.currentTime = t;
+      if (dub.src) dub.currentTime = t;
+    }
+
+    function jumpVideosTo(sec) { switchTab('player'); seekSynced(sec); }
+
+    function escapeHtml(s) {
+      return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+    function escapeAttr(s) { return escapeHtml(s); }
+  </script>
+</body>
+</html>

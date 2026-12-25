@@ -12,11 +12,14 @@
 .venv/
 venv/
 __pycache__/
+**/__pycache__/
 *.py[cod]
+*.pyc
 *$py.class
 .pytest_cache/
+**/.pytest_cache/
 
-# Runtime working & output directories
+# Runtime working, database & model directories
 work_temp/
 output/
 input/
@@ -24,10 +27,26 @@ separated/
 example_output/
 Example Output/
 demo/
+.models/
+checkpoints/
+backend/storage/
+*.db
+*.sqlite*
 
 # Secrets & environment
 .env
 .env.*
+.env.local
+.ai_dub_jwt_secret
+backend/.env
+frontend/.env.local
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+
+# Frontend build artifacts
+frontend/node_modules/
+frontend/.next/
 
 # OS / IDE clutter
 .DS_Store
