@@ -51,6 +51,50 @@ def save_pdf(user_id: str, project_id: str, data: bytes) -> str:
     return dest.relative_to(root).as_posix()
 
 
+def stream_upload_to_file(
+    upload_file: Any,
+    dest_path: Path,
+    max_bytes: int,
+    too_large_msg: str,
+    empty_msg: str = "Uploaded file is empty.",
+    chunk_size: int = 1024 * 1024,
+) -> int:
+    """Stream an UploadFile to disk in chunks while enforcing size limits."""
+    dest_path.parent.mkdir(parents=True, exist_ok=True)
+    total = 0
+    try:
+        with dest_path.open("wb") as out_f:
+            while True:
+                chunk = upload_file.file.read(chunk_size)
+                if not chunk:
+                    break
+                total += len(chunk)
+                if total > max_bytes:
+                    raise HTTPException(status_code=413, detail=too_large_msg)
+                out_f.write(chunk)
+        if total == 0:
+            raise HTTPException(status_code=400, detail=empty_msg)
+        return total
+    except Exception:
+        dest_path.unlink(missing_ok=True)
+        raise
+
+
+def cleanup_pdf_scratch(user_id: str, project_id: str) -> None:
+    """Remove temporary PDF work and preview directories after job completion or failure."""
+    try:
+        uid = _validate_uuid(user_id, "user")
+        pid = _validate_uuid(project_id, "project")
+        root = _storage_root()
+        proj_dir = _safe_join(root, "users", uid, "projects", pid)
+        for sub in ("work", "previews"):
+            d = _safe_join(proj_dir, sub)
+            if d.is_dir():
+                shutil.rmtree(d, ignore_errors=True)
+    except Exception:
+        pass
+
+
 def get_pdf_path(user_id: str, project_id: str) -> Path:
     """Resolve and verify the stored PDF path for a user's project."""
     uid = _validate_uuid(user_id, "user")

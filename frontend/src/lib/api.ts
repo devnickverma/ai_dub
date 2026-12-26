@@ -1,5 +1,7 @@
 export type TtsProvider = "gemini_tts" | "deepgram_flux" | "indextts";
 
+const DIRECT_UPLOAD_BASE = (process.env.NEXT_PUBLIC_DIRECT_BACKEND_URL || "").replace(/\/+$/, "");
+
 export interface HealthResponse {
   status: string;
   database: string;
@@ -327,7 +329,7 @@ export const api = {
     if (title && title.trim()) {
       form.append("title", title.trim());
     }
-    const res = await fetch("/api/pdf/projects", {
+    const res = await fetch(`${DIRECT_UPLOAD_BASE}/api/pdf/projects`, {
       method: "POST",
       credentials: "include",
       body: form,
@@ -476,7 +478,7 @@ export const api = {
     const form = new FormData();
     form.append("file", file);
     if (title?.trim()) form.append("title", title.trim());
-    const res = await fetch("/api/video/projects", {
+    const res = await fetch(`${DIRECT_UPLOAD_BASE}/api/video/projects`, {
       method: "POST",
       credentials: "include",
       body: form,
