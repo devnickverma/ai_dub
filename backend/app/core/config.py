@@ -33,6 +33,12 @@ class Settings(BaseSettings):
     MAX_PDF_UPLOAD_MB: int = 50
     LOCAL_MODELS_DIR: str = r"D:\ai_dub_models"
 
+    # Optional R2 / S3-compatible object storage (for persistent cloud media)
+    OBJECT_STORAGE_ENDPOINT: str = ""
+    OBJECT_STORAGE_BUCKET: str = ""
+    OBJECT_STORAGE_ACCESS_KEY: str = ""
+    OBJECT_STORAGE_SECRET_KEY: str = ""
+
     @property
     def effective_models_dir(self) -> Path:
         cand = Path(self.LOCAL_MODELS_DIR)
