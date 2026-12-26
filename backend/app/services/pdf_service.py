@@ -44,6 +44,30 @@ def validate_and_inspect_pdf(data: bytes) -> tuple[int, Optional[str]]:
         raise HTTPException(status_code=400, detail=f"Could not parse PDF document: {exc}") from exc
 
 
+def validate_and_inspect_pdf_file(pdf_path: Path) -> tuple[int, Optional[str]]:
+    """Verify PDF magic header and extract page_count + optional title from disk."""
+    if not pdf_path.is_file() or pdf_path.stat().st_size == 0:
+        raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+    with pdf_path.open("rb") as fh:
+        head = fh.read(1024)
+    if not head.lstrip().startswith(b"%PDF-"):
+        raise HTTPException(status_code=400, detail="Invalid file: expected a valid %PDF- document.")
+
+    try:
+        with pymupdf.open(str(pdf_path)) as doc:
+            page_count = doc.page_count
+            if page_count < 1:
+                raise HTTPException(status_code=400, detail="PDF has zero pages.")
+            meta_title = (doc.metadata or {}).get("title") or None
+            if meta_title:
+                meta_title = meta_title.strip() or None
+            return page_count, meta_title
+    except HTTPException:
+        raise
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"Could not parse PDF document: {exc}") from exc
+
+
 def get_pdf_page_count(pdf_path: Path) -> int:
     """Return total page count of a stored PDF."""
     try:

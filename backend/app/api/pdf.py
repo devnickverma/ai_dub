@@ -835,6 +835,7 @@ async def _run_generate_video_job(
     finally:
         if db is not None:
             _close_bg_session(db, gen)
+        storage_service.cleanup_pdf_scratch(user_id, project_id)
 
 
 async def _run_rebuild_video_job(
@@ -900,6 +901,7 @@ async def _run_rebuild_video_job(
     finally:
         if db is not None:
             _close_bg_session(db, gen)
+        storage_service.cleanup_pdf_scratch(user_id, project_id)
 
 
 @router.get("/voices", response_model=PdfVoicesOut)
@@ -925,28 +927,50 @@ async def create_pdf_project(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> PdfProjectSummaryOut:
-    data = await file.read()
-    page_count, meta_title = pdf_service.validate_and_inspect_pdf(data)
+    from app.core.config import settings
+    import shutil
+    import tempfile
 
-    clean_title = (title or "").strip()
-    if not clean_title:
-        clean_title = meta_title or (file.filename or "Untitled PDF").rsplit(".", 1)[0]
-    clean_title = unique_project_title(db, current_user.id, "pdf_narration", clean_title)
+    max_bytes = settings.MAX_PDF_UPLOAD_MB * 1024 * 1024
+    with tempfile.NamedTemporaryFile(delete=False, suffix=".pdf") as tmp:
+        tmp_path = Path(tmp.name)
 
-    project = Project(
-        user_id=current_user.id,
-        type="pdf_narration",
-        title=clean_title,
-        status="ready",
-    )
-    db.add(project)
-    db.commit()
-    db.refresh(project)
+    try:
+        await asyncio.to_thread(
+            storage_service.stream_upload_to_file,
+            file,
+            tmp_path,
+            max_bytes,
+            f"PDF exceeds MAX_PDF_UPLOAD_MB limit ({settings.MAX_PDF_UPLOAD_MB} MB).",
+            "Uploaded file is empty.",
+        )
+        page_count, meta_title = pdf_service.validate_and_inspect_pdf_file(tmp_path)
 
-    storage_key = storage_service.save_pdf(current_user.id, project.id, data)
-    project.source_file_url = storage_key
-    db.commit()
-    db.refresh(project)
+        clean_title = (title or "").strip()
+        if not clean_title:
+            clean_title = meta_title or (file.filename or "Untitled PDF").rsplit(".", 1)[0]
+        clean_title = unique_project_title(db, current_user.id, "pdf_narration", clean_title)
+
+        project = Project(
+            user_id=current_user.id,
+            type="pdf_narration",
+            title=clean_title,
+            status="ready",
+        )
+        db.add(project)
+        db.commit()
+        db.refresh(project)
+
+        dest = storage_service._safe_join(
+            storage_service._project_dir(current_user.id, project.id),
+            "source.pdf",
+        )
+        shutil.move(str(tmp_path), str(dest))
+        project.source_file_url = dest.relative_to(storage_service._storage_root()).as_posix()
+        db.commit()
+        db.refresh(project)
+    finally:
+        tmp_path.unlink(missing_ok=True)
 
     return PdfProjectSummaryOut(
         id=project.id,

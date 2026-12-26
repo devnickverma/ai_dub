@@ -691,6 +691,8 @@ async def _run_video_dub_job(
         state["stage"] = "Failed"
         state["error"] = _friendly_video_error(exc)
         raise RuntimeError(state["error"]) from exc
+    finally:
+        _cleanup_video_scratch(user_id, project_id)
 
 
 async def _run_rebuild_dub_job(
@@ -814,11 +816,6 @@ async def upload_video_project(
     ext = Path(filename).suffix.lower()
     if ext not in ALLOWED_VIDEO_EXTS:
         raise HTTPException(status_code=400, detail="Supported video formats: .mp4, .mov, .mkv, .webm.")
-    data = await file.read()
-    if not data:
-        raise HTTPException(status_code=400, detail="Uploaded video file is empty.")
-    if len(data) > MAX_VIDEO_UPLOAD_BYTES:
-        raise HTTPException(status_code=413, detail="Video file exceeds 100 MB limit.")
 
     raw_title = (title or Path(filename).stem).strip() or "Untitled Video"
     clean_title = unique_project_title(db, current_user.id, "video_dub", raw_title)
@@ -827,8 +824,27 @@ async def upload_video_project(
     db.commit()
     db.refresh(project)
 
-    storage_key = storage_service.save_source_video(current_user.id, project.id, ext, data)
-    project.source_file_url = storage_key
+    clean_ext = ext.lstrip(".").lower()
+    dest = storage_service._safe_join(
+        storage_service._project_dir(current_user.id, project.id),
+        f"source.{clean_ext}",
+    )
+    try:
+        await asyncio.to_thread(
+            storage_service.stream_upload_to_file,
+            file,
+            dest,
+            MAX_VIDEO_UPLOAD_BYTES,
+            "Video file exceeds 100 MB limit.",
+            "Uploaded video file is empty.",
+        )
+    except Exception:
+        storage_service.delete_project_files(current_user.id, project.id)
+        db.delete(project)
+        db.commit()
+        raise
+
+    project.source_file_url = dest.relative_to(storage_service._storage_root()).as_posix()
     db.commit()
 
     video_path = storage_service.get_source_video_path(current_user.id, project.id)

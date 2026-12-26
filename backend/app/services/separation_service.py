@@ -108,6 +108,7 @@ def separate_vocals_and_bgm(
     vocals_out: Path,
     no_vocals_out: Path,
     model_filename: str = DEFAULT_SEPARATION_MODEL,
+    force_full_stems: bool = False,
 ) -> dict[str, str]:
     """
     Separate 44.1 kHz stereo audio into stems/vocals.wav and stems/no_vocals.wav using
@@ -126,10 +127,12 @@ def separate_vocals_and_bgm(
     try:
         from audio_separator.separator import Separator
     except ImportError as exc:
-        raise HTTPException(
-            status_code=500,
-            detail="audio-separator is not installed. Run: pip install 'audio-separator[cpu]'",
-        ) from exc
+        if force_full_stems:
+            raise HTTPException(
+                status_code=500,
+                detail="audio-separator is not installed. Run: pip install 'audio-separator[cpu]'",
+            ) from exc
+        return fast_extract_vocal_and_ducked_bgm(source_44k_wav, vocals_out, no_vocals_out)
 
     vocals_out.parent.mkdir(parents=True, exist_ok=True)
     no_vocals_out.parent.mkdir(parents=True, exist_ok=True)
