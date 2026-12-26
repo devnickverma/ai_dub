@@ -91,6 +91,10 @@ def clear_session_cookie(response: Response) -> None:
 def get_current_user_optional(request: Request, db: Session = Depends(get_db)) -> Optional[User]:
     token = request.cookies.get(COOKIE_NAME)
     if not token:
+        auth_header = request.headers.get("Authorization") or ""
+        if auth_header.startswith("Bearer "):
+            token = auth_header.removeprefix("Bearer ").strip()
+    if not token:
         return None
     try:
         payload = decode_access_token(token)

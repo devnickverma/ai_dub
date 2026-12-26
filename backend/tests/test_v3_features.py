@@ -378,3 +378,36 @@ def test_duplicate_upload_auto_rename(v3_ctx, monkeypatch):
         for _ in range(2)
     ]
     assert t_vids == ["part_01", "part_01 (1)"]
+
+
+def test_direct_upload_bearer_token_and_secure_cookie_attrs(v3_ctx, monkeypatch):
+    client, _SessionMaker, _storage_dir = v3_ctx
+    _signup_and_add_keys(client, "bearer_user", "bearer@gmail.com")
+
+    # 1. Cookie-authenticated client requests upload token
+    r_tok = client.get("/api/auth/upload-token")
+    assert r_tok.status_code == 200, r_tok.text
+    tok = r_tok.json()["token"]
+    assert tok
+
+    # 2. Simulate cross-origin direct upload without cookies (Bearer header only)
+    client.cookies.clear()
+    r_up = client.post(
+        "/api/pdf/projects",
+        headers={"Authorization": f"Bearer {tok}"},
+        files={"file": ("direct.pdf", _make_sample_pdf_bytes(1), "application/pdf")},
+        data={"title": "Direct Upload"},
+    )
+    assert r_up.status_code == 200, r_up.text
+    assert r_up.json()["title"] == "Direct Upload"
+
+    # 3. Verify COOKIE_SECURE=True sets SameSite=none + Secure
+    from fastapi import Response
+    from app.core import security
+
+    monkeypatch.setattr(settings, "COOKIE_SECURE", True)
+    resp = Response()
+    security.set_session_cookie(resp, tok)
+    set_cookie_hdr = resp.headers.get("set-cookie", "").lower()
+    assert "samesite=none" in set_cookie_hdr
+    assert "secure" in set_cookie_hdr
