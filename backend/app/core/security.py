@@ -72,7 +72,7 @@ def set_session_cookie(response: Response, token: str) -> None:
         key=COOKIE_NAME,
         value=token,
         httponly=True,
-        samesite="lax",
+        samesite="none" if settings.COOKIE_SECURE else "lax",
         secure=settings.COOKIE_SECURE,
         max_age=TOKEN_EXPIRE_HOURS * 3600,
         path="/",
@@ -80,7 +80,12 @@ def set_session_cookie(response: Response, token: str) -> None:
 
 
 def clear_session_cookie(response: Response) -> None:
-    response.delete_cookie(key=COOKIE_NAME, path="/")
+    response.delete_cookie(
+        key=COOKIE_NAME,
+        path="/",
+        samesite="none" if settings.COOKIE_SECURE else "lax",
+        secure=settings.COOKIE_SECURE,
+    )
 
 
 def get_current_user_optional(request: Request, db: Session = Depends(get_db)) -> Optional[User]:
