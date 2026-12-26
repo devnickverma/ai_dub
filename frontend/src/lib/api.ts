@@ -2,6 +2,24 @@ export type TtsProvider = "gemini_tts" | "deepgram_flux" | "indextts";
 
 const DIRECT_UPLOAD_BASE = (process.env.NEXT_PUBLIC_DIRECT_BACKEND_URL || "").replace(/\/+$/, "");
 
+async function getDirectUploadHeaders(): Promise<Record<string, string>> {
+  if (!DIRECT_UPLOAD_BASE) return {};
+  const res = await fetch("/api/auth/upload-token", {
+    credentials: "include",
+    cache: "no-store",
+  });
+  if (!res.ok) return {};
+  try {
+    const data = (await res.json()) as { token?: string };
+    if (data?.token) {
+      return { Authorization: `Bearer ${data.token}` };
+    }
+  } catch {
+    // fall back to cookie-only
+  }
+  return {};
+}
+
 export interface HealthResponse {
   status: string;
   database: string;
@@ -329,9 +347,11 @@ export const api = {
     if (title && title.trim()) {
       form.append("title", title.trim());
     }
+    const headers = await getDirectUploadHeaders();
     const res = await fetch(`${DIRECT_UPLOAD_BASE}/api/pdf/projects`, {
       method: "POST",
       credentials: "include",
+      headers,
       body: form,
     });
     if (!res.ok) {
@@ -478,9 +498,11 @@ export const api = {
     const form = new FormData();
     form.append("file", file);
     if (title?.trim()) form.append("title", title.trim());
+    const headers = await getDirectUploadHeaders();
     const res = await fetch(`${DIRECT_UPLOAD_BASE}/api/video/projects`, {
       method: "POST",
       credentials: "include",
+      headers,
       body: form,
     });
     if (!res.ok) {

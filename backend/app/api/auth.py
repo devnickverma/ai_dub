@@ -90,3 +90,9 @@ def logout(response: Response) -> dict[str, bool]:
 @router.get("/me", response_model=UserOut)
 def me(current_user: User = Depends(get_current_user)) -> UserOut:
     return _user_out(current_user)
+
+
+@router.get("/upload-token")
+def upload_token(current_user: User = Depends(get_current_user)) -> dict[str, str]:
+    """Issue a bearer token from the active session cookie for direct cross-origin uploads."""
+    return {"token": create_access_token(current_user)}
