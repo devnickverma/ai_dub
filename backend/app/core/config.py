@@ -28,6 +28,7 @@ class Settings(BaseSettings):
     JWT_SECRET: str = ""
     MASTER_ENCRYPTION_KEY: str = ""
     CORS_ORIGINS: str = "http://localhost:3000"
+    CORS_ORIGIN_REGEX: str = r"^https://[a-z0-9-]+(?:-[a-z0-9-]+)*\.vercel\.app$"
     COOKIE_SECURE: bool = False
     STORAGE_DIR: str = "storage"
     MAX_PDF_UPLOAD_MB: int = 50
@@ -59,7 +60,15 @@ class Settings(BaseSettings):
 
     @property
     def cors_origins_list(self) -> list[str]:
-        return [o.strip() for o in self.CORS_ORIGINS.split(",") if o.strip()]
+        raw = (self.CORS_ORIGINS or "").strip()
+        if raw.startswith("[") and raw.endswith("]"):
+            raw = raw[1:-1]
+        origins: list[str] = []
+        for part in raw.split(","):
+            cleaned = part.strip().strip("\"'").strip().rstrip("/")
+            if cleaned:
+                origins.append(cleaned)
+        return origins
 
 
 settings = Settings()

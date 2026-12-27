@@ -411,3 +411,25 @@ def test_direct_upload_bearer_token_and_secure_cookie_attrs(v3_ctx, monkeypatch)
     set_cookie_hdr = resp.headers.get("set-cookie", "").lower()
     assert "samesite=none" in set_cookie_hdr
     assert "secure" in set_cookie_hdr
+
+
+def test_cors_preflight_options_pdf_and_video(v3_ctx):
+    from app.core.config import Settings
+
+    s = Settings(CORS_ORIGINS='["https://example.com/", " http://localhost:3000/ "]')
+    assert s.cors_origins_list == ["https://example.com", "http://localhost:3000"]
+
+    client, _SessionMaker, _storage_dir = v3_ctx
+    origin = "https://ai-dub-preview.vercel.app"
+    for path in ("/api/pdf/projects", "/api/video/projects"):
+        r_opt = client.options(
+            path,
+            headers={
+                "Origin": origin,
+                "Access-Control-Request-Method": "POST",
+                "Access-Control-Request-Headers": "authorization,content-type",
+            },
+        )
+        assert r_opt.status_code == 200, (path, r_opt.text)
+        assert r_opt.headers.get("access-control-allow-origin") == origin
+        assert r_opt.headers.get("access-control-allow-credentials") == "true"
