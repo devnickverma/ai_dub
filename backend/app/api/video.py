@@ -18,8 +18,10 @@ from app.models.entities import Project, ScriptSegment, UsageLog, User, UserInte
 from app.schemas.video import (
     GenerateDubRequest,
     RegenerateSegmentRequest,
+    RenameVideoProjectRequest,
     SpeakerProfileOut,
     VideoJobStatusOut,
+    VideoProjectRenameOut,
     VideoProjectSummaryOut,
     VideoSegmentOut,
 )
@@ -607,6 +609,7 @@ async def _run_video_dub_job(
                 "wav_path": str(seg_wav_paths[i]),
                 "start_sec": utterances[i]["start"],
                 "end_sec": utterances[i]["end"],
+                "text": adapted_lines[i],
                 "orig_rms_db": orig_rms_dbs[i] if i < len(orig_rms_dbs) else None,
             }
             for i in range(total)
@@ -891,6 +894,20 @@ def get_video_poster(
     return FileResponse(path=str(poster_path), media_type="image/jpeg")
 
 
+@router.patch("/projects/{project_id}", response_model=VideoProjectRenameOut)
+def rename_video_project(
+    project_id: str,
+    req: RenameVideoProjectRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> VideoProjectRenameOut:
+    project = _get_user_video_project(db, current_user, project_id)
+    project.title = req.title
+    db.commit()
+    db.refresh(project)
+    return VideoProjectRenameOut(id=project.id, title=project.title)
+
+
 @router.delete("/projects/{project_id}")
 def delete_video_project(
     project_id: str,
@@ -929,18 +946,15 @@ async def generate_dubbed_video(
     worker_url: Optional[str] = None
     worker_token: Optional[str] = None
     warning: Optional[str] = None
-    if req.tts_engine == "colab_indextts":
-        if not integ.indextts_url or not integ.indextts_token_encrypted:
-            raise HTTPException(status_code=400, detail="Connect your Colab IndexTTS-2.5 worker in Settings first.")
-        worker_url = integ.indextts_url
-        worker_token = decrypt_secret(integ.indextts_token_encrypted)
-        if not worker_token:
-            raise HTTPException(status_code=400, detail="Colab worker token could not be decrypted.")
-    elif req.target_language != "EN":
-        warning = (
-            f"Cloud Deepgram Flux TTS is English-only (selected {req.target_language}). "
-            "Connect the free Colab IndexTTS-2.5 worker in Settings for native ZH/JA/ES/AR dubbing & voice cloning."
+    if not integ.indextts_url or not integ.indextts_token_encrypted:
+        raise HTTPException(
+            status_code=400,
+            detail="Video Dubbing requires a connected Google Colab GPU worker in Settings. For fast captions without a GPU, use Transcribe & Subtitles.",
         )
+    worker_url = integ.indextts_url
+    worker_token = decrypt_secret(integ.indextts_token_encrypted)
+    if not worker_token:
+        raise HTTPException(status_code=400, detail="Colab worker token could not be decrypted.")
 
     meta = storage_service.load_video_meta(current_user.id, project.id) or {}
     full_dur = float(meta.get("duration_sec") or 30.0)
@@ -1010,6 +1024,86 @@ async def generate_dubbed_video(
         on_cancel_cb=_on_cancel,
     )
     return _build_status_out(db, current_user, project)
+
+
+@router.post("/projects/{project_id}/transcribe")
+async def transcribe_video_nova3(
+    project_id: str,
+    diarize: bool = Query(default=True),
+    language: str = Query(default="multi"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict[str, object]:
+    """Extract compact MP3 audio from an uploaded video and generate Nova-3 transcripts + SRT/VTT/TXT."""
+    import shutil
+    import subprocess
+    import tempfile
+
+    project = _get_user_video_project(db, current_user, project_id)
+    integ = db.query(UserIntegration).filter(UserIntegration.user_id == current_user.id).first()
+    if integ is None or not integ.deepgram_key_encrypted:
+        raise HTTPException(status_code=400, detail="Add your Deepgram API key in Settings first.")
+    dg_key = decrypt_secret(integ.deepgram_key_encrypted)
+    if not dg_key:
+        raise HTTPException(status_code=400, detail="Deepgram API key could not be decrypted.")
+
+    video_path = storage_service.get_source_video_path(current_user.id, project.id)
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise HTTPException(status_code=500, detail="ffmpeg is required for audio extraction.")
+
+    with tempfile.TemporaryDirectory() as tmpdir:
+        mp3_path = Path(tmpdir) / "audio.mp3"
+        proc = await asyncio.to_thread(
+            subprocess.run,
+            [ffmpeg, "-hide_banner", "-loglevel", "error", "-y", "-i", str(video_path), "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", str(mp3_path)],
+            capture_output=True,
+        )
+        if proc.returncode != 0 or not mp3_path.is_file():
+            raise HTTPException(status_code=500, detail="Could not extract audio from video.")
+        audio_bytes = mp3_path.read_bytes()
+
+    res = await deepgram_service.transcribe_nova3(
+        api_key=dg_key,
+        audio_bytes=audio_bytes,
+        content_type="audio/mpeg",
+        diarize=diarize,
+        language=language,
+    )
+    proj_dir = video_path.parent
+    (proj_dir / "subtitles.srt").write_text(str(res["srt"]), encoding="utf-8")
+    (proj_dir / "subtitles.vtt").write_text(str(res["vtt"]), encoding="utf-8")
+    (proj_dir / "transcript.txt").write_text(str(res["txt"]), encoding="utf-8")
+    db.add(
+        UsageLog(
+            user_id=current_user.id,
+            provider="deepgram",
+            operation="video_transcribe_nova3",
+            chars_or_seconds=float(len(audio_bytes) / 1024.0),
+            status="success",
+        )
+    )
+    db.commit()
+    return res
+
+
+@router.get("/projects/{project_id}/transcript/download", response_model=None)
+def download_video_transcript(
+    project_id: str,
+    fmt: str = Query(default="srt"),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> Response:
+    project = _get_user_video_project(db, current_user, project_id)
+    video_path = storage_service.get_source_video_path(current_user.id, project.id)
+    clean_fmt = fmt.strip().lower()
+    if clean_fmt not in ("srt", "vtt", "txt"):
+        raise HTTPException(status_code=400, detail="Format must be srt, vtt, or txt.")
+    fname = f"subtitles.{clean_fmt}" if clean_fmt in ("srt", "vtt") else "transcript.txt"
+    target = video_path.parent / fname
+    if not target.is_file():
+        raise HTTPException(status_code=404, detail="Transcript has not been generated yet.")
+    return FileResponse(path=str(target), media_type="text/plain; charset=utf-8", filename=fname)
 
 
 @router.post("/projects/{project_id}/cancel", response_model=VideoJobStatusOut)

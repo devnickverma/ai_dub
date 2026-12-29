@@ -13,7 +13,9 @@ import {
   Loader2,
   Lock,
   Pencil,
+  Play,
   RefreshCw,
+  Square,
   Trash2,
   UploadCloud,
   Wand2,
@@ -21,6 +23,9 @@ import {
 import { AppShell } from "@/components/app-shell";
 import { useAuth } from "@/components/auth-provider";
 import { ConfirmDeleteModal } from "@/components/confirm-delete-modal";
+import { StudioSelect } from "@/components/ui/studio-select";
+import { VoicePicker } from "@/components/ui/voice-picker";
+import { useVoicePreview } from "@/components/voice-preview-provider";
 import {
   api,
   ApiError,
@@ -31,6 +36,7 @@ import {
   PdfProjectDetailOut,
   PdfProjectSummaryOut,
   PdfVoicesOut,
+  VideoQualityOption,
 } from "@/lib/api";
 
 const DOC_STYLE_OPTIONS: { id: DocTypeOption; label: string }[] = [
@@ -66,13 +72,12 @@ function formatProfilePill(prof: DocProfileSummaryOut | null | undefined): strin
   return `${prefix}${typeLabel} • ${toneLabel} • ${prof.reading_order.toUpperCase()}`;
 }
 
-const EXPRESSIVITY_TICKS: { value: number | null; label: string }[] = [
-  { value: null, label: "Auto (Calm / Natural)" },
-  { value: -2, label: "-2 Calm" },
-  { value: -1, label: "-1 Soft" },
-  { value: 0, label: "0 Natural" },
-  { value: 1, label: "+1 Lively" },
-  { value: 2, label: "+2 Animated" },
+const EXPRESSIVITY_LEVELS: { value: number; short: string; label: string }[] = [
+  { value: -2, short: "-2", label: "Calm" },
+  { value: -1, short: "-1", label: "Soft" },
+  { value: 0, short: "0", label: "Natural" },
+  { value: 1, short: "+1", label: "Lively" },
+  { value: 2, short: "+2", label: "Animated" },
 ];
 
 const DETAIL_LEVEL_OPTIONS: { value: DetailLevelOption; label: string; description: string }[] = [
@@ -93,7 +98,15 @@ const DETAIL_LEVEL_OPTIONS: { value: DetailLevelOption; label: string; descripti
   },
 ];
 
-const SPEED_OPTIONS: number[] = [0.8, 0.85, 0.9, 0.95, 1.0, 1.1];
+const SPEED_OPTIONS: number[] = [0.8, 0.85, 0.9, 0.95, 1.0, 1.05, 1.15];
+const QUICK_SPEED_PRESETS: number[] = [0.95, 1.0, 1.05, 1.15];
+
+const QUALITY_OPTIONS: { value: VideoQualityOption; label: string; description: string }[] = [
+  { value: "draft", label: "Draft (Fast)", description: "Fastest encode, lighter text detail" },
+  { value: "balanced", label: "Balanced (Sharp)", description: "1440px source, fast Render-safe encode" },
+  { value: "crisp", label: "Crisp (Default)", description: "Lossless 1920px PNG + CRF 18 for sharp text" },
+  { value: "master", label: "Master (Local Demo)", description: "2560px PNG + CRF 16 for maximum clarity" },
+];
 
 function countSkippedInRange(raw: string, start: number, end: number): number {
   const trimmed = raw.trim();
@@ -129,6 +142,7 @@ function formatDuration(sec: number | null | undefined): string {
 export default function PdfStudioPage() {
   const { cloudAiReady } = useAuth();
   const router = useRouter();
+  const { playingVoiceId, loadingVoiceId, errorMessage: voicePreviewError, toggleVoice } = useVoicePreview();
 
   // Library & upload state
   const [projects, setProjects] = useState<PdfProjectSummaryOut[]>([]);
@@ -153,11 +167,13 @@ export default function PdfStudioPage() {
   const [docType, setDocType] = useState<DocTypeOption>("auto");
   const [detailLevel, setDetailLevel] = useState<DetailLevelOption>("moderate");
   const [customBrief, setCustomBrief] = useState<string>("");
-  const [voiceId, setVoiceId] = useState<string>("flux-cliff-en");
+  const [voiceId, setVoiceId] = useState<string>("aura-2-thalia-en");
   const [speed, setSpeed] = useState<number>(1.0);
   const [expressivity, setExpressivity] = useState<number | null>(0);
+  const [quality, setQuality] = useState<VideoQualityOption>("crisp");
   const [videoVersion, setVideoVersion] = useState<number>(() => Date.now());
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const pollFailCountRef = useRef<number>(0);
   const generatingLockRef = useRef<boolean>(false);
 
   const deepgramVoices = useMemo(() => voices?.deepgram_voices || [], [voices]);
@@ -173,19 +189,24 @@ export default function PdfStudioPage() {
     async (projectId: string) => {
       try {
         const st = await api.getPdfProjectStatus(projectId);
+        pollFailCountRef.current = 0;
         setJobStatus(st);
         if (st.state !== "running") {
           stopPolling();
           if (st.state === "completed") {
             setVideoVersion(Date.now());
+            api.getPdfProject(projectId).then(setActiveProject).catch(() => {});
           }
           if (st.state === "failed" && st.error) {
             setErrorMsg(st.error);
           }
         }
       } catch (err) {
-        stopPolling();
-        setErrorMsg(err instanceof ApiError ? err.message : "Failed to fetch job status.");
+        pollFailCountRef.current += 1;
+        if (pollFailCountRef.current >= 6) {
+          stopPolling();
+          setErrorMsg(err instanceof ApiError ? err.message : "Failed to fetch job status.");
+        }
       }
     },
     [stopPolling]
@@ -195,8 +216,9 @@ export default function PdfStudioPage() {
     (projectId: string) => {
       stopPolling();
       pollRef.current = setInterval(() => {
-        refreshStatus(projectId);
-      }, 1500);
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+        void refreshStatus(projectId).catch(() => {});
+      }, 2000);
     },
     [stopPolling, refreshStatus]
   );
@@ -337,6 +359,7 @@ export default function PdfStudioPage() {
         speed,
         doc_type: docType,
         detail_level: detailLevel,
+        quality,
         skip_pages: skipPages.trim() || undefined,
         auto_skip_boilerplate: autoSkipBoilerplate,
         include_subtitles: includeSubtitles,
@@ -347,6 +370,36 @@ export default function PdfStudioPage() {
       router.push("/library");
     } catch (err) {
       setErrorMsg(err instanceof ApiError ? err.message : "Could not start video generation.");
+    } finally {
+      generatingLockRef.current = false;
+    }
+  }
+
+  async function handleRetryFailed() {
+    if (!activeProject || generatingLockRef.current || isRunning) return;
+    generatingLockRef.current = true;
+    setErrorMsg(null);
+    const s = Math.max(1, Math.min(activeProject.page_count, startPage));
+    const e = Math.max(s, Math.min(activeProject.page_count, endPage));
+    try {
+      const next = await api.retryFailedPdfPages(activeProject.id, {
+        start_page: s,
+        end_page: e,
+        voice_id: voiceId,
+        expressivity,
+        speed,
+        doc_type: docType,
+        detail_level: detailLevel,
+        quality,
+        skip_pages: skipPages.trim() || undefined,
+        auto_skip_boilerplate: autoSkipBoilerplate,
+        include_subtitles: includeSubtitles,
+        custom_brief: docType === "other_custom" ? customBrief.trim() : undefined,
+      });
+      setJobStatus(next);
+      startPolling(activeProject.id);
+    } catch (err) {
+      setErrorMsg(err instanceof ApiError ? err.message : "Could not retry failed pages.");
     } finally {
       generatingLockRef.current = false;
     }
@@ -450,8 +503,14 @@ export default function PdfStudioPage() {
             </Link>
           </div>
         ) : !activeProject ? (
-          /* LIBRARY & UPLOAD VIEW */
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          /* CENTERED UPLOAD STUDIO */
+          <div className="max-w-3xl mx-auto space-y-4">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <span className="text-xs font-mono text-[var(--text-muted)]">UPLOAD PDF FOR NARRATION</span>
+              <Link href="/library" className="text-xs font-mono text-indigo-400 hover:underline">
+                View Library &rarr;
+              </Link>
+            </div>
             <form
               onSubmit={handleUpload}
               onDragOver={(e) => {
@@ -516,390 +575,338 @@ export default function PdfStudioPage() {
                 {uploading ? "Uploading PDF..." : "Upload & Open Studio"}
               </button>
             </form>
-
-            <div className="lg:col-span-2 border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-4">
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <div className="text-xs font-mono text-slate-400">DRAFT PDF DOCUMENTS</div>
-                <Link href="/library" className="text-xs font-mono text-sky-400 hover:text-sky-300 hover:underline">
-                  View completed in Library &rarr;
-                </Link>
-              </div>
-
-              {(() => {
-                const draftPdfs = projects.filter(
-                  (p) => p.queue_status !== "completed" && p.generated_pages_count === 0
-                );
-                if (loadingLibrary) {
-                  return (
-                    <div className="py-12 flex items-center justify-center gap-2 text-xs text-slate-400">
-                      <Loader2 className="w-4 h-4 animate-spin text-sky-400" />
-                      Loading PDF projects...
-                    </div>
-                  );
-                }
-                if (draftPdfs.length === 0) {
-                  return (
-                    <div className="py-12 text-center space-y-2 border border-white/10 rounded-xl bg-black/40">
-                      <BookOpen className="w-7 h-7 text-slate-500 mx-auto" />
-                      <p className="text-xs text-slate-300">No ungenerated PDFs waiting here.</p>
-                      <p className="text-[11px] text-slate-500">
-                        Upload a new PDF on the left, or view completed narrations in{" "}
-                        <Link href="/library" className="text-sky-400 hover:underline">
-                          Library
-                        </Link>
-                        .
-                      </p>
-                    </div>
-                  );
-                }
-                return (
-                  <div className="space-y-2.5">
-                    {draftPdfs.slice(0, 8).map((p) => (
-                      <div
-                        key={p.id}
-                        className="border border-white/10 bg-black/40 rounded-xl px-4 py-3 flex items-center justify-between gap-3"
-                      >
-                        <div className="min-w-0 flex-1 space-y-0.5">
-                          <h3 className="text-sm font-semibold text-white truncate">{p.title}</h3>
-                          <p className="text-[11px] font-mono text-slate-400">
-                            {p.page_count} pages &bull; Uploaded {new Date(p.created_at).toLocaleString()}
-                          </p>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => openProject(p.id)}
-                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-white text-xs font-medium transition"
-                          >
-                            <Film className="w-3.5 h-3.5" />
-                            Open
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeleteTarget(p)}
-                            className="p-1.5 rounded-lg border border-white/10 hover:border-red-500/50 hover:bg-red-950/40 text-slate-400 hover:text-red-300 transition"
-                            title="Delete project"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                );
-              })()}
-            </div>
           </div>
-        ) : (
-          /* SELECTED PROJECT — VIDEO-FIRST WORKSPACE */
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
-            {/* Setup & Progress Card */}
-            <div className="border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-4">
-              <div className="text-xs font-mono font-semibold text-emerald-400">VIDEO GENERATION SETUP</div>
-
-              <div className="grid grid-cols-3 gap-2.5">
-                <div>
-                  <label className="block text-[10px] font-mono text-slate-400 mb-1">From Page</label>
-                  <input
-                    type="number"
-                    min={1}
-                    max={activeProject.page_count}
-                    disabled={isRunning}
-                    value={startPage}
-                    onChange={(e) => setStartPage(Math.max(1, Number(e.target.value) || 1))}
-                    className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-mono text-slate-400 mb-1">To Page</label>
-                  <input
-                    type="number"
-                    min={startPage}
-                    max={activeProject.page_count}
-                    disabled={isRunning}
-                    value={endPage}
-                    onChange={(e) => setEndPage(Math.min(activeProject.page_count, Number(e.target.value) || activeProject.page_count))}
-                    className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-                <div>
-                  <label className="block text-[10px] font-mono text-slate-400 mb-1">Skip Pages</label>
-                  <input
-                    type="text"
-                    disabled={isRunning}
-                    value={skipPages}
-                    onChange={(e) => setSkipPages(e.target.value)}
-                    placeholder="e.g., 3, 5, 12-14"
-                    className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-emerald-500"
-                  />
-                </div>
-              </div>
-              {skipPages.trim() && (
-                <p className="text-[10px] font-mono text-slate-400 -mt-2">
-                  {countSkippedInRange(skipPages, startPage, endPage)} page(s) in range will be skipped before generation.
-                </p>
+        ) : videoReady ? (
+          /* VIDEO RESULT VIEW */
+          <div className="max-w-5xl mx-auto glass-card rounded-2xl p-6 space-y-4">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <span className="text-xs font-mono text-emerald-400">GENERATED NARRATION VIDEO</span>
+              {jobStatus?.model_used && (
+                <span className="text-[11px] font-mono text-[var(--text-muted)]">Reader: {jobStatus.model_used}</span>
               )}
+            </div>
 
-              <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  disabled={isRunning}
-                  checked={autoSkipBoilerplate}
-                  onChange={(e) => setAutoSkipBoilerplate(e.target.checked)}
-                  className="rounded border-slate-700 bg-[#0b0f17] accent-emerald-500"
-                />
-                <span>Auto-skip cover / legal / references</span>
-              </label>
+            <video
+              key={videoVersion}
+              controls
+              playsInline
+              src={`/api/pdf/projects/${activeProject.id}/video?t=${videoVersion}`}
+              className="w-full max-w-2xl max-h-[360px] mx-auto block rounded-xl bg-black border border-[var(--border-hairline)]"
+            />
 
-              <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
-                <input
-                  type="checkbox"
-                  disabled={isRunning}
-                  checked={includeSubtitles}
-                  onChange={(e) => setIncludeSubtitles(e.target.checked)}
-                  className="rounded border-slate-700 bg-[#0b0f17] accent-emerald-500"
-                />
-                <span>Include Subtitles (max 2 lines)</span>
-              </label>
-
-              <div>
-                <label className="block text-[10px] font-mono text-slate-400 mb-1">Detail Level</label>
-                <div className="grid grid-cols-3 gap-1">
-                  {DETAIL_LEVEL_OPTIONS.map((opt) => (
-                    <button
-                      key={opt.value}
-                      type="button"
-                      title={opt.description}
-                      disabled={isRunning}
-                      onClick={() => setDetailLevel(opt.value)}
-                      className={`py-1.5 rounded text-[11px] font-mono border transition ${
-                        detailLevel === opt.value
-                          ? "border-emerald-500 bg-emerald-600/20 text-emerald-200 font-semibold"
-                          : "border-slate-800 bg-[#0b0f17] text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      {opt.label}
-                    </button>
-                  ))}
-                </div>
-                <p className="text-[11px] text-slate-400 mt-1.5">
-                  {DETAIL_LEVEL_OPTIONS.find((o) => o.value === detailLevel)?.description}
-                </p>
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-mono text-slate-400 mb-1">Document Style</label>
-                <select
-                  disabled={isRunning}
-                  value={docType}
-                  onChange={(e) => setDocType(e.target.value as DocTypeOption)}
-                  className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-emerald-500"
+            <div className="flex flex-wrap items-center gap-2.5 pt-1">
+              {!isRunning && (jobStatus?.failed_pages?.length ?? 0) > 0 && (
+                <button
+                  type="button"
+                  onClick={handleRetryFailed}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-amber-500/40 bg-amber-500/15 hover:bg-amber-500/25 text-amber-300 text-xs font-semibold transition"
                 >
-                  {DOC_STYLE_OPTIONS.map((opt) => (
-                    <option key={opt.id} value={opt.id}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {docType === "other_custom" && (
-                <div>
-                  <label className="block text-[10px] font-mono text-slate-400 mb-1">
-                    Custom Description ({customBrief.length}/500)
-                  </label>
-                  <textarea
-                    rows={3}
-                    maxLength={500}
-                    disabled={isRunning}
-                    value={customBrief}
-                    onChange={(e) => setCustomBrief(e.target.value)}
-                    placeholder="Briefly describe what this document is and how you want it narrated (e.g., 'Medical revision notes — calm teacher tone, explain terms, skip headers')."
-                    className="w-full p-2.5 rounded-md bg-[#0b0f17] border border-slate-700 focus:border-emerald-500 focus:outline-none text-xs text-slate-100 resize-none"
-                  />
-                </div>
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Retry {jobStatus?.failed_pages?.length} Failed Page(s)
+                </button>
               )}
 
-              <div className="grid grid-cols-3 gap-2">
-                <div className="col-span-2">
-                  <label className="block text-[10px] font-mono text-slate-400 mb-1">Narrator Voice</label>
-                  <select
-                    disabled={isRunning}
-                    value={voiceId}
-                    onChange={(e) => setVoiceId(e.target.value)}
-                    className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
-                  >
-                    {deepgramVoices.map((v) => (
-                      <option key={v.id} value={v.id}>
-                        {v.name} — {v.trait}
-                      </option>
-                    ))}
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-[10px] font-mono text-slate-400 mb-1">Speed</label>
-                  <select
-                    disabled={isRunning}
-                    value={speed}
-                    onChange={(e) => setSpeed(Number(e.target.value))}
-                    className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs font-mono text-slate-100 focus:outline-none focus:border-sky-500"
-                  >
-                    {SPEED_OPTIONS.map((sp) => (
-                      <option key={sp} value={sp}>
-                        {sp.toFixed(2)}x
-                      </option>
-                    ))}
-                  </select>
-                </div>
-              </div>
+              <Link
+                href={`/studio/pdf/${activeProject.id}/edit`}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-[var(--accent)] text-white text-xs font-semibold transition"
+              >
+                <Pencil className="w-3.5 h-3.5" />
+                Edit Generation
+              </Link>
 
-              <div>
-                <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 mb-1">
-                  <span>Expressivity</span>
-                  <span className="text-sky-300">
-                    {expressivity === null
-                      ? "Auto (Calm / Natural)"
-                      : EXPRESSIVITY_TICKS.find((t) => t.value === expressivity)?.label}
-                  </span>
-                </div>
-                <div className="grid grid-cols-3 gap-1">
-                  {EXPRESSIVITY_TICKS.map((tick) => (
-                    <button
-                      key={String(tick.value)}
-                      type="button"
-                      disabled={isRunning}
-                      onClick={() => setExpressivity(tick.value)}
-                      className={`py-1 rounded text-[10px] font-mono border transition ${
-                        expressivity === tick.value
-                          ? "border-sky-500 bg-sky-600/25 text-sky-200 font-semibold"
-                          : "border-slate-800 bg-[#0b0f17] text-slate-400 hover:text-slate-200"
-                      }`}
-                    >
-                      {tick.label}
-                    </button>
-                  ))}
-                </div>
-              </div>
+              <a
+                href={`/api/pdf/projects/${activeProject.id}/video?download=1`}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-2)] text-[var(--text-primary)] text-xs font-medium transition"
+              >
+                <Download className="w-3.5 h-3.5" />
+                Download MP4
+              </a>
 
-              {jobStatus?.doc_profile?.language_note && (
-                <div className="text-[11px] text-sky-200 bg-sky-950/35 border border-sky-800/60 rounded px-2.5 py-1.5">
-                  {jobStatus.doc_profile.language_note}
-                </div>
-              )}
-
-              {/* Compact Progress Bar inside card */}
-              {isRunning && jobStatus && (
-                <div className="border border-sky-800/60 bg-[#0b0f17] rounded-lg p-3 space-y-1.5">
-                  <div className="flex items-center justify-between text-[11px]">
-                    <span className="inline-flex items-center gap-1.5 text-sky-300 font-medium truncate">
-                      <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
-                      <span className="truncate">{jobStatus.stage}</span>
-                    </span>
-                    <span className="font-mono text-sky-400 shrink-0">{jobStatus.percent}%</span>
-                  </div>
-                  <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                    <div
-                      className="h-full bg-sky-500 transition-all duration-300"
-                      style={{ width: `${jobStatus.percent}%` }}
-                    />
-                  </div>
-                </div>
-              )}
-
-              {errorMsg && (
-                <div className="border border-red-800/80 bg-red-950/40 text-red-200 rounded-lg px-3 py-2 text-xs flex items-center justify-between gap-2">
-                  <span>{errorMsg}</span>
-                  <button type="button" onClick={() => setErrorMsg(null)} className="text-red-300 hover:text-white font-mono shrink-0">
-                    Dismiss
-                  </button>
-                </div>
+              {jobStatus?.video_stale && (
+                <button
+                  type="button"
+                  disabled={isRunning}
+                  onClick={handleRebuildVideo}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  Rebuild Video
+                </button>
               )}
 
               <button
                 type="button"
                 disabled={isRunning}
-                onClick={() => handleGenerateVideo(false)}
-                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 rounded-md bg-emerald-600 hover:bg-emerald-500 disabled:opacity-40 text-white text-xs font-semibold transition"
+                onClick={() => handleGenerateVideo(true)}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-[var(--border-hairline)] bg-[var(--surface-2)] disabled:opacity-40 text-[var(--text-muted)] hover:text-[var(--text-primary)] text-xs transition ml-auto"
               >
-                {isRunning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
-                {isRunning ? "Generating Video..." : "Generate Video"}
+                <RefreshCw className="w-3.5 h-3.5" />
+                Generate New
               </button>
             </div>
+          </div>
+        ) : (
+          /* HORIZONTAL SINGLE-SCREEN SETUP (NO DUPLICATE AUDITION PANEL) */
+          (() => {
+            const totalSelected = Math.max(0, endPage - startPage + 1 - countSkippedInRange(skipPages, startPage, endPage));
+            const estMinutes = Math.max(1, Math.round((totalSelected * 0.75) / Math.max(0.5, speed)));
+            return (
+              <div className="max-w-6xl mx-auto space-y-3.5">
+                {/* Top Slim Glassmorphic Summary Bar */}
+                <div className="glass-card rounded-2xl px-4 py-3 flex items-center justify-between flex-wrap gap-3">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span className="px-2 py-0.5 rounded-full text-[10px] font-mono border pill-pdf shrink-0">PDF</span>
+                    <span className="text-sm font-semibold text-[var(--text-primary)] truncate">{activeProject.title}</span>
+                  </div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span className="px-2.5 py-1 rounded-full text-[11px] font-mono bg-[var(--surface-2)] border border-[var(--border-hairline)] text-[var(--text-primary)]">
+                      Pages: {totalSelected}/{activeProject.page_count}
+                    </span>
+                    <span className="px-2.5 py-1 rounded-full text-[11px] font-mono bg-[var(--surface-2)] border border-[var(--border-hairline)] text-[var(--text-primary)]">
+                      Est. ~{estMinutes} min
+                    </span>
+                    <span className="px-2.5 py-1 rounded-full text-[11px] font-mono bg-[var(--surface-2)] border border-[var(--border-hairline)] text-[var(--text-muted)] capitalize">
+                      {detailLevel} &bull; {speed.toFixed(2)}x
+                    </span>
+                    <Link href="/library" className="text-xs font-mono text-indigo-400 hover:underline ml-1">
+                      &larr; Library
+                    </Link>
+                  </div>
+                </div>
 
-            {/* Video Result Area */}
-            <div className="lg:col-span-2 border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-4">
-              {videoReady ? (
-                <>
-                  <div className="flex items-center justify-between flex-wrap gap-2">
-                    <span className="text-xs font-mono text-emerald-400">GENERATED NARRATION VIDEO (1280x720 MP4)</span>
-                    {jobStatus?.model_used && (
-                      <span className="text-[11px] font-mono text-slate-400">
-                        Reader: {jobStatus.model_used}
-                      </span>
-                    )}
+                {/* Main 3-Column Horizontal Grid */}
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 items-stretch">
+                  {/* Column 1: Page Range & Options */}
+                  <div className="glass-card rounded-2xl p-4 space-y-3">
+                    <div className="text-[11px] font-mono uppercase tracking-wider text-violet-400">1. Page Range</div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">From</label>
+                        <input
+                          type="number"
+                          min={1}
+                          max={activeProject.page_count}
+                          disabled={isRunning}
+                          value={startPage}
+                          onChange={(e) => setStartPage(Math.max(1, Number(e.target.value) || 1))}
+                          className="w-full px-3 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border-hairline)] text-xs font-mono text-[var(--text-primary)]"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">To</label>
+                        <input
+                          type="number"
+                          min={startPage}
+                          max={activeProject.page_count}
+                          disabled={isRunning}
+                          value={endPage}
+                          onChange={(e) => setEndPage(Math.min(activeProject.page_count, Number(e.target.value) || activeProject.page_count))}
+                          className="w-full px-3 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border-hairline)] text-xs font-mono text-[var(--text-primary)]"
+                        />
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">Skip Pages</label>
+                      <input
+                        type="text"
+                        disabled={isRunning}
+                        value={skipPages}
+                        onChange={(e) => setSkipPages(e.target.value)}
+                        placeholder="e.g., 3, 5, 12-14"
+                        className="w-full px-3 py-1.5 rounded-lg bg-[var(--surface-2)] border border-[var(--border-hairline)] text-xs font-mono text-[var(--text-primary)]"
+                      />
+                    </div>
+                    <div className="space-y-2 pt-1">
+                      <label className="flex items-center gap-2 text-xs text-[var(--text-primary)] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          disabled={isRunning}
+                          checked={autoSkipBoilerplate}
+                          onChange={(e) => setAutoSkipBoilerplate(e.target.checked)}
+                          className="rounded accent-[var(--accent)]"
+                        />
+                        <span>Auto-skip cover / legal / references</span>
+                      </label>
+                      <label className="flex items-center gap-2 text-xs text-[var(--text-primary)] cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          disabled={isRunning}
+                          checked={includeSubtitles}
+                          onChange={(e) => setIncludeSubtitles(e.target.checked)}
+                          className="rounded accent-[var(--accent)]"
+                        />
+                        <span>Include Subtitles (max 2 lines)</span>
+                      </label>
+                    </div>
                   </div>
 
-                  <video
-                    key={videoVersion}
-                    controls
-                    playsInline
-                    src={`/api/pdf/projects/${activeProject.id}/video?t=${videoVersion}`}
-                    className="w-full max-w-xl max-h-[300px] mx-auto block rounded-lg bg-black border border-slate-800"
-                  />
-
-                  <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                    <Link
-                      href={`/studio/pdf/${activeProject.id}/edit`}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-sky-600 hover:bg-sky-500 text-white text-xs font-semibold transition"
-                    >
-                      <Pencil className="w-3.5 h-3.5" />
-                      Edit Generation
-                    </Link>
-
-                    <a
-                      href={`/api/pdf/projects/${activeProject.id}/video?download=1`}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 text-slate-100 text-xs font-medium transition"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      Download MP4
-                    </a>
-
-                    {jobStatus?.video_stale && (
-                      <button
-                        type="button"
-                        disabled={isRunning}
-                        onClick={handleRebuildVideo}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md bg-amber-500 hover:bg-amber-400 text-slate-950 text-xs font-semibold transition"
-                      >
-                        <RefreshCw className="w-3.5 h-3.5" />
-                        Rebuild Video
-                      </button>
-                    )}
-
-                    <button
-                      type="button"
+                  {/* Column 2: Detail, Style & Quality */}
+                  <div className="glass-card rounded-2xl p-4 space-y-3">
+                    <div className="text-[11px] font-mono uppercase tracking-wider text-violet-400">2. Style &amp; Quality</div>
+                    <div>
+                      <label className="block text-[11px] font-medium text-[var(--text-muted)] mb-1">Detail Level</label>
+                      <div className="grid grid-cols-3 gap-1 p-1 rounded-xl bg-[var(--surface-2)] border border-[var(--border-hairline)]">
+                        {DETAIL_LEVEL_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            title={opt.description}
+                            disabled={isRunning}
+                            onClick={() => setDetailLevel(opt.value)}
+                            className={`py-1.5 rounded-lg text-xs font-medium transition ${
+                              detailLevel === opt.value
+                                ? "bg-[var(--accent)] text-white shadow-sm"
+                                : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <StudioSelect
+                      label="Document Style"
                       disabled={isRunning}
-                      onClick={() => handleGenerateVideo(true)}
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-md border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-40 text-slate-300 text-xs transition ml-auto"
-                    >
-                      <RefreshCw className="w-3.5 h-3.5" />
-                      Generate New
+                      value={docType}
+                      options={DOC_STYLE_OPTIONS.map((opt) => ({ value: opt.id, label: opt.label }))}
+                      onChange={(val) => setDocType(val)}
+                    />
+                    {docType === "other_custom" && (
+                      <textarea
+                        rows={2}
+                        maxLength={500}
+                        disabled={isRunning}
+                        value={customBrief}
+                        onChange={(e) => setCustomBrief(e.target.value)}
+                        placeholder="Custom narration style brief..."
+                        className="w-full p-2 rounded-lg bg-[var(--surface-2)] border border-[var(--border-hairline)] text-xs text-[var(--text-primary)] resize-none"
+                      />
+                    )}
+                    <StudioSelect
+                      label="Render Quality"
+                      disabled={isRunning}
+                      value={quality}
+                      options={QUALITY_OPTIONS}
+                      onChange={(val) => setQuality(val)}
+                    />
+                  </div>
+
+                  {/* Column 3: Voice, Speed & Expressivity */}
+                  <div className="glass-card rounded-2xl p-4 space-y-3">
+                    <div className="text-[11px] font-mono uppercase tracking-wider text-violet-400">3. Voice &amp; Pacing</div>
+                    <VoicePicker
+                      label="Narrator Voice"
+                      disabled={isRunning}
+                      value={voiceId}
+                      voices={deepgramVoices}
+                      onChange={(id) => setVoiceId(id)}
+                      previewSpeed={speed}
+                      previewExpressivity={expressivity ?? 0}
+                    />
+                    <div className="space-y-1.5">
+                      <StudioSelect
+                        label="Playback Speed"
+                        disabled={isRunning}
+                        value={String(speed)}
+                        options={SPEED_OPTIONS.map((sp) => ({
+                          value: String(sp),
+                          label: `${sp.toFixed(2)}x${sp === 1.0 ? " (Recommended)" : ""}`,
+                        }))}
+                        onChange={(val) => setSpeed(Number(val))}
+                      />
+                      <div className="flex items-center gap-1">
+                        {QUICK_SPEED_PRESETS.map((sp) => (
+                          <button
+                            key={sp}
+                            type="button"
+                            disabled={isRunning}
+                            onClick={() => setSpeed(sp)}
+                            className={`px-2 py-0.5 rounded-md text-[10px] font-mono border transition ${
+                              Math.abs(speed - sp) < 1e-6
+                                ? "border-transparent bg-[var(--accent)] text-white font-semibold"
+                                : "border-[var(--border-hairline)] bg-[var(--surface-2)] text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                            }`}
+                          >
+                            {sp.toFixed(2)}x
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                    <div>
+                      <div className="flex items-center justify-between gap-2 mb-1">
+                        <span className="text-[11px] font-medium text-[var(--text-muted)]">Expressivity</span>
+                        <span className="text-[10px] font-mono text-[var(--text-muted)]">Flux / Auto</span>
+                      </div>
+                      <div className="grid grid-cols-5 gap-1 p-1 rounded-xl bg-[var(--surface-2)] border border-[var(--border-hairline)]">
+                        {EXPRESSIVITY_LEVELS.map((tick) => {
+                          const active = expressivity === tick.value;
+                          return (
+                            <button
+                              key={tick.value}
+                              type="button"
+                              disabled={isRunning}
+                              onClick={() => setExpressivity(tick.value)}
+                              className={`py-1 rounded-lg text-[10px] font-medium transition text-center ${
+                                active ? "bg-[var(--accent)] text-white shadow-sm" : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                              }`}
+                            >
+                              {tick.short}
+                            </button>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                {voicePreviewError && (
+                  <div className="text-[11px] text-[var(--text-primary)] bg-[var(--surface-2)] border border-[var(--border-hairline)] rounded-lg px-3 py-2">
+                    {voicePreviewError}
+                  </div>
+                )}
+
+                {isRunning && jobStatus && (
+                  <div className="glass-card rounded-xl p-3 space-y-1.5">
+                    <div className="flex items-center justify-between text-[11px]">
+                      <span className="inline-flex items-center gap-1.5 text-sky-300 font-medium truncate">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+                        <span className="truncate">{jobStatus.stage}</span>
+                      </span>
+                      <span className="font-mono text-sky-400 shrink-0">{jobStatus.percent}%</span>
+                    </div>
+                    <div className="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                      <div className="h-full bg-sky-500 transition-all duration-300" style={{ width: `${jobStatus.percent}%` }} />
+                    </div>
+                  </div>
+                )}
+
+                {errorMsg && (
+                  <div className="border border-red-800/80 bg-red-950/40 text-red-200 rounded-lg px-3 py-2 text-xs flex items-center justify-between gap-2">
+                    <span>{errorMsg}</span>
+                    <button type="button" onClick={() => setErrorMsg(null)} className="text-red-300 hover:text-white font-mono shrink-0">
+                      Dismiss
                     </button>
                   </div>
-                </>
-              ) : (
-                <div className="py-20 text-center space-y-2.5 border border-dashed border-slate-800 rounded-lg bg-[#0b0f17]">
-                  <Film className="w-9 h-9 text-slate-500 mx-auto" />
-                  <p className="text-sm font-medium text-slate-200">
-                    {isRunning ? "Building your narrated video..." : "No video generated yet"}
-                  </p>
-                  <p className="text-xs text-slate-400 max-w-md mx-auto">
-                    Choose a page range and narrator voice on the left, then click <strong>Generate Video</strong> to render all pages into one playable MP4.
-                  </p>
+                )}
+
+                {/* Bottom Full-Width Horizontal Action Bar */}
+                <div className="glass-card rounded-2xl p-3 flex items-center justify-between gap-4 flex-wrap">
+                  <span className="text-xs text-[var(--text-muted)]">
+                    Ready to narrate {totalSelected} page(s) with <span className="font-mono text-[var(--text-primary)]">{voiceId}</span>
+                  </span>
+                  <button
+                    type="button"
+                    disabled={isRunning}
+                    onClick={() => handleGenerateVideo(false)}
+                    className="inline-flex items-center justify-center gap-2 px-6 py-2.5 rounded-xl bg-[var(--accent)] hover:bg-[var(--accent-hover)] disabled:opacity-40 text-white text-xs font-semibold transition"
+                  >
+                    {isRunning ? <Loader2 className="w-4 h-4 animate-spin" /> : <Wand2 className="w-4 h-4" />}
+                    {isRunning ? "Generating Video..." : "Generate Video"}
+                  </button>
                 </div>
-              )}
-            </div>
-          </div>
+              </div>
+            );
+          })()
         )}
       </div>
       <ConfirmDeleteModal

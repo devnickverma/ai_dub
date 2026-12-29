@@ -1,7 +1,10 @@
 """Split-Screen PDF Narration & Video Pipeline API endpoints."""
 
 import asyncio
+import hashlib
+import inspect
 import json
+import shutil
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -13,8 +16,9 @@ from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from app.api.projects import unique_project_title
+from app.core.config import settings
 from app.core.crypto import decrypt_secret
-from app.core.database import SessionLocal, get_db
+from app.core.database import SessionLocal, get_db, sanitize_db_text, sanitize_db_value
 from app.core.security import get_current_user
 from app.models.entities import PdfPage, Project, ScriptSegment, UsageLog, User, UserIntegration
 from app.schemas.pdf import (
@@ -26,10 +30,12 @@ from app.schemas.pdf import (
     PdfPageStatusOut,
     PdfPageSummaryOut,
     PdfProjectDetailOut,
+    PdfProjectRenameOut,
     PdfProjectSummaryOut,
     PdfVoicesOut,
     PrepareScriptRequest,
     RegeneratePageRequest,
+    RenamePdfProjectRequest,
     ToggleSkipPageRequest,
     UpdateScriptRequest,
     VoiceOptionOut,
@@ -95,6 +101,9 @@ def _get_job_state(project_id: str, page_count: int, user_id: str) -> dict[str, 
             "stage": "ready" if video_ready else "idle",
             "current_page": 0,
             "total_pages": page_count,
+            "scripts_done": 0,
+            "audio_done": 0,
+            "clips_done": 0,
             "start_page": 1,
             "end_page": page_count,
             "percent": 100 if video_ready else 0,
@@ -246,11 +255,11 @@ def _upsert_page_meta_segment(
         )
         db.add(seg)
     if emotion_style is not None:
-        seg.emotion_style = emotion_style
+        seg.emotion_style = sanitize_db_text(emotion_style)
     if voice_id is not None:
-        seg.voice_id = voice_id
+        seg.voice_id = sanitize_db_text(voice_id)
     if last_prompt is not None:
-        seg.source_text = last_prompt
+        seg.source_text = sanitize_db_text(last_prompt)
     return seg
 
 
@@ -308,6 +317,7 @@ def _get_or_extract_page(
     )
     if page is None or page.raw_text is None:
         raw_text, page_count, _ = pdf_service.extract_page_text(pdf_path, page_number)
+        raw_text = sanitize_db_text(raw_text)
         if page is None:
             page = PdfPage(
                 project_id=project_id,
@@ -392,6 +402,20 @@ def _build_status_out(db: Session, user: User, project: Project, page_count: int
     pct = qinfo["progress_pct"] if (qinfo and qinfo["status"] == "processing") else state["percent"]
     stage_lbl = qinfo["stage_label"] if (qinfo and qinfo["status"] in ("pending", "processing", "cancelled")) else state["stage"]
     eff_state = "running" if q_status in ("pending", "processing") else ("cancelled" if q_status == "cancelled" else state["state"])
+    db_scripts = sum(1 for pg in pages_db if (pg.narration_script or "").strip() or pg.status == "skipped")
+    db_audio = sum(1 for pg in pages_db if pg.audio_url or pg.status == "skipped")
+    db_clips = sum(
+        1
+        for num in range_nums
+        if storage_service.get_page_clip_path(user.id, project.id, num, must_exist=False).is_file()
+    )
+    scripts_done = max(int(state.get("scripts_done", 0)), db_scripts) if eff_state == "running" else db_scripts
+    audio_done = max(int(state.get("audio_done", 0)), db_audio) if eff_state == "running" else db_audio
+    clips_done = max(int(state.get("clips_done", 0)), db_clips) if eff_state == "running" else db_clips
+    failed_pages = [
+        p.page_number for p in pages_db if p.status in ("skipped_reader_failed", "failed_tts", "failed_video")
+    ]
+
     return PdfJobStatusOut(
         project_id=project.id,
         state=eff_state,
@@ -401,6 +425,9 @@ def _build_status_out(db: Session, user: User, project: Project, page_count: int
         eta_seconds=eta_sec,
         current_page=state["current_page"],
         total_pages=state["total_pages"],
+        scripts_done=scripts_done,
+        audio_done=audio_done,
+        clips_done=clips_done,
         start_page=start_p,
         end_page=end_p,
         percent=state["percent"],
@@ -410,6 +437,7 @@ def _build_status_out(db: Session, user: User, project: Project, page_count: int
         video_duration_sec=state.get("video_duration_sec"),
         video_updated_at=state.get("video_updated_at"),
         error=state.get("error"),
+        failed_pages=failed_pages,
         doc_profile=_to_profile_summary(
             state.get("doc_profile") or storage_service.load_doc_profile(user.id, project.id)
         ),
@@ -459,6 +487,9 @@ async def _run_generate_video_job(
     worker_token: Optional[str] = None,
     allow_auto_skip: bool = False,
     include_subtitles: bool = True,
+    quality: str = "crisp",
+    framing: str = "auto",
+    retry_failed_only: bool = False,
     queue_entry: Optional[QueuedJobEntry] = None,
 ) -> None:
     db, gen = _open_bg_session(app_overrides)
@@ -508,18 +539,20 @@ async def _run_generate_video_job(
             meta = _get_page_meta_segment(db, project_id, page_num)
             m = _decode_page_meta(meta)
             user_skipped = page_num in skip_page_set
+            user_skipped = page_num in skip_page_set
+            raw_status = page.status
+            retrying_failed_script = retry_failed_only and raw_status == "skipped_reader_failed"
+            retrying_failed_tts = retry_failed_only and raw_status == "failed_tts"
             _, _, is_spread = pdf_service.get_page_layout_info(pdf_path, page_num)
-            page_jpeg = pdf_service.render_page_jpeg(pdf_path, page_num, max_long_side=1152, quality=80)
             page_ctx[page_num] = {
                 "raw_text": (page.raw_text or "").strip(),
-                "jpeg": page_jpeg,
                 "is_double_spread": is_spread,
-                "script": "" if user_skipped else (page.narration_script or "").strip(),
+                "script": "" if (user_skipped or retrying_failed_script) else (page.narration_script or "").strip(),
                 "duration_sec": float(page.duration_sec or 0.0),
                 "model_used": m["model_used"],
-                "status": "skipped" if user_skipped else page.status,
-                "skipped": True if user_skipped else (m["skipped"] or page.status == "skipped"),
-                "skip_reason": "user_skip" if user_skipped else m["skip_reason"],
+                "status": "skipped" if user_skipped else ("pending" if (retrying_failed_script or retrying_failed_tts) else raw_status),
+                "skipped": True if user_skipped else (False if (retrying_failed_script or retrying_failed_tts) else (m["skipped"] or raw_status == "skipped")),
+                "skip_reason": "user_skip" if user_skipped else (None if (retrying_failed_script or retrying_failed_tts) else m["skip_reason"]),
                 "user_skipped": user_skipped,
                 "dg_breaks_applied": m["dg_breaks_applied"],
                 "audio_rebuilt": False,
@@ -528,17 +561,44 @@ async def _run_generate_video_job(
         _close_bg_session(db, gen)
         db, gen = None, None
 
-        # ── PIPELINED PAGE-BY-PAGE EXECUTION: Stage 1 (Script) -> Stage 2 (TTS) -> Stage 3 (Clip) ──
+        # ── LOW-MEMORY PIPELINED EXECUTION (Render 512MB safe): Stage 1 -> Stage 2 -> Stage 3 ──
         tts_queue: asyncio.Queue[Optional[int]] = asyncio.Queue()
         clip_queue: asyncio.Queue[Optional[int]] = asyncio.Queue()
         clip_paths_by_page: dict[int, Path] = {}
+        clip_failures: list[int] = []
 
         stage1_done = 0
         stage2_done = 0
         stage3_done = 0
-        sem_stage1 = asyncio.Semaphore(3)
-        tts_worker_count = 1 if tts_engine == "colab_indextts" else 5
-        clip_worker_count = 2
+        script_ms_total = 0
+        tts_ms_total = 0
+        ffmpeg_ms_total = 0
+        gemini_fallbacks = 0
+        gemini_retry_429_503_504 = 0
+        q_cfg = video_service.get_quality_preset(quality)
+        pdf_sha256 = await asyncio.to_thread(storage_service.compute_file_sha256, pdf_path)
+        profile_hash = hashlib.sha256(
+            json.dumps(
+                {
+                    "doc_type": doc_profile.get("doc_type"),
+                    "detail_level": detail_level,
+                    "mode": mode,
+                    "custom_brief": custom_brief or "",
+                    "allow_auto_skip": allow_auto_skip,
+                },
+                sort_keys=True,
+            ).encode("utf-8")
+        ).hexdigest()[:16]
+        ref_pno = next((p for p in page_nums if not page_ctx[p].get("user_skipped")), page_nums[0])
+        ref_w, ref_h, _ = pdf_service.get_page_layout_info(pdf_path, ref_pno)
+        canvas_w, canvas_h = video_service.resolve_canvas_dimensions(ref_w, ref_h, framing)
+        state["total_pages"] = total
+        state["scripts_done"] = 0
+        state["audio_done"] = 0
+        state["clips_done"] = 0
+        sem_stage1 = asyncio.Semaphore(2)
+        tts_worker_count = 1 if tts_engine == "colab_indextts" else settings.effective_deepgram_tts_concurrency
+        clip_worker_count = settings.effective_ffmpeg_workers
 
         def _report_pipeline_progress(label: str, pno: int) -> None:
             pct = 5 + int(((stage1_done + stage2_done + stage3_done) / max(1, 3 * total)) * 90)
@@ -546,77 +606,154 @@ async def _run_generate_video_job(
             state["current_page"] = pno
             state["stage"] = label
             state["percent"] = pct
+            state["scripts_done"] = stage1_done
+            state["audio_done"] = stage2_done
+            state["clips_done"] = stage3_done
             if queue_entry:
                 job_queue.update_progress(project_id, pct, label)
+
+        def _persist_page_progress(pno: int, ctx: dict[str, Any]) -> None:
+            for attempt in range(2):
+                p_db, p_gen = _open_bg_session(app_overrides)
+                try:
+                    pg = (
+                        p_db.query(PdfPage)
+                        .filter(PdfPage.project_id == project_id, PdfPage.page_number == pno)
+                        .first()
+                    )
+                    if pg is None:
+                        pg, _ = _get_or_extract_page(p_db, user_id, project_id, pno, commit=False)
+                    pg.narration_script = sanitize_db_text(ctx["script"])
+                    pg.status = sanitize_db_text(ctx["status"])
+                    if ctx.get("audio_rebuilt"):
+                        pg.audio_url = ctx.get("audio_key")
+                        pg.duration_sec = ctx.get("duration_sec")
+                        if ctx.get("status") not in ("failed_video", "failed_tts", "skipped_reader_failed"):
+                            pg.status = "audio_ready"
+                    p_db.commit()
+                    break
+                except OperationalError:
+                    p_db.rollback()
+                    if attempt == 1:
+                        break
+                finally:
+                    _close_bg_session(p_db, p_gen)
 
         _report_pipeline_progress(f"Pipelining {total} pages (script + voice + video)...", start_page)
 
         async def _stage1_one(pno: int) -> None:
-            nonlocal stage1_done
+            nonlocal stage1_done, script_ms_total, gemini_fallbacks, gemini_retry_429_503_504
+            t_s1 = time.perf_counter()
             if queue_entry:
                 queue_entry.check_cancelled()
             ctx = page_ctx[pno]
             if not (ctx["user_skipped"] or (not force_regenerate and (ctx["script"] or ctx["skipped"]))):
-                async with sem_stage1:
-                    if queue_entry:
-                        queue_entry.check_cancelled()
-                    raw_text = ctx["raw_text"]
-                    image_based = pdf_service.is_page_image_based(raw_text)
-                    eff_doc_type = str(doc_profile.get("doc_type", "mixed_other"))
-                    send_img = ctx["jpeg"] if (
-                        eff_doc_type in ("manga_comic", "business_slides", "other_custom", "educational_textbook", "research_report", "notes_study")
-                        or mode == "manga"
-                        or image_based
-                    ) else None
-                    try:
-                        script, _, res_status, model_used, _ = await gemini_service.prepare_page_narration(
-                            api_key=gemini_key,
-                            raw_text=raw_text,
-                            mode=mode,  # type: ignore[arg-type]
-                            emotional_cues=False,
-                            page_image_bytes=send_img,
-                            page_number=pno,
-                            total_pages=total_pdf_pages,
-                            doc_title=doc_title,
-                            content_type=mode,
-                            doc_profile=doc_profile,
-                            custom_brief=custom_brief,
-                            is_double_spread=bool(ctx["is_double_spread"]),
-                            detail_level=detail_level,  # type: ignore[arg-type]
-                            allow_auto_skip=allow_auto_skip,
+                script_cache_key = f"{pdf_sha256[:16]}:{profile_hash}"
+                cached_script = (
+                    None
+                    if force_regenerate
+                    else storage_service.get_cached_script_by_hash(user_id, project_id, pno, script_cache_key)
+                )
+                if cached_script is not None:
+                    ctx["script"] = sanitize_db_text(str(cached_script.get("script") or ""))
+                    ctx["status"] = sanitize_db_text(str(cached_script.get("status") or "script_ready"))
+                    ctx["model_used"] = cached_script.get("model_used")
+                    ctx["skipped"] = bool(cached_script.get("skipped", False))
+                    ctx["skip_reason"] = cached_script.get("skip_reason")
+                    ctx["usage_ok"] = True
+                else:
+                    async with sem_stage1:
+                        if queue_entry:
+                            queue_entry.check_cancelled()
+                        raw_text = ctx["raw_text"]
+                        image_based = pdf_service.is_page_image_based(raw_text)
+                        eff_doc_type = str(doc_profile.get("doc_type", "mixed_other"))
+                        need_img = (
+                            eff_doc_type in ("manga_comic", "business_slides", "other_custom", "educational_textbook", "research_report", "notes_study")
+                            or mode == "manga"
+                            or image_based
                         )
-                        ctx["script"] = script
-                        ctx["status"] = res_status
-                        ctx["model_used"] = model_used
-                        if res_status == "skipped" and (allow_auto_skip or ctx["user_skipped"]):
-                            ctx["skipped"] = True
-                            ctx["skip_reason"] = "Skipped"
-                        else:
-                            ctx["skipped"] = False
-                            ctx["skip_reason"] = None
-                        ctx["usage_ok"] = True
-                    except Exception as exc:
-                        err_txt = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc!r}"
-                        print(f"[STAGE1] page={pno} reader failed: {err_txt[:180]}", flush=True)
-                        if len(raw_text) >= 25:
-                            ctx["script"] = raw_text
-                            ctx["status"] = "script_ready"
-                            ctx["model_used"] = "raw_text_fallback"
-                            ctx["skipped"] = False
-                            ctx["skip_reason"] = None
-                        else:
-                            ctx["script"] = ""
-                            ctx["status"] = "skipped_reader_failed"
-                            ctx["model_used"] = None
-                            ctx["reader_error"] = err_txt[:200]
-                        ctx["usage_ok"] = False
+                        send_img = (
+                            await asyncio.to_thread(
+                                pdf_service.render_page_jpeg,
+                                pdf_path,
+                                pno,
+                                int(q_cfg["max_long_side"]),
+                                int(q_cfg["jpeg_quality"]),
+                            )
+                            if need_img
+                            else None
+                        )
+                        try:
+                            script, _, res_status, model_used, attempts = await gemini_service.prepare_page_narration(
+                                api_key=gemini_key,
+                                raw_text=raw_text,
+                                mode=mode,  # type: ignore[arg-type]
+                                emotional_cues=False,
+                                page_image_bytes=send_img,
+                                page_number=pno,
+                                total_pages=total_pdf_pages,
+                                doc_title=doc_title,
+                                content_type=mode,
+                                doc_profile=doc_profile,
+                                custom_brief=custom_brief,
+                                is_double_spread=bool(ctx["is_double_spread"]),
+                                detail_level=detail_level,  # type: ignore[arg-type]
+                                allow_auto_skip=allow_auto_skip,
+                            )
+                            for att in attempts or []:
+                                if att.get("status") == "fallback":
+                                    gemini_fallbacks += 1
+                                reason_l = str(att.get("reason") or "").lower()
+                                if any(code in reason_l for code in ("429", "503", "504", "timeout", "unavailable", "quota")):
+                                    gemini_retry_429_503_504 += 1
+                            ctx["script"] = script
+                            ctx["status"] = res_status
+                            ctx["model_used"] = model_used
+                            if res_status == "skipped" and (allow_auto_skip or ctx["user_skipped"]):
+                                ctx["skipped"] = True
+                                ctx["skip_reason"] = "Skipped"
+                            else:
+                                ctx["skipped"] = False
+                                ctx["skip_reason"] = None
+                            ctx["usage_ok"] = True
+                            storage_service.save_cached_script_by_hash(
+                                user_id,
+                                project_id,
+                                pno,
+                                script_cache_key,
+                                {
+                                    "script": ctx["script"],
+                                    "status": ctx["status"],
+                                    "model_used": ctx["model_used"],
+                                    "skipped": ctx["skipped"],
+                                    "skip_reason": ctx["skip_reason"],
+                                },
+                            )
+                        except Exception as exc:
+                            err_txt = getattr(exc, "detail", None) or f"{type(exc).__name__}: {exc!r}"
+                            print(f"[STAGE1] page={pno} reader failed: {err_txt[:180]}", flush=True)
+                            if len(raw_text) >= 25:
+                                ctx["script"] = raw_text
+                                ctx["status"] = "script_ready"
+                                ctx["model_used"] = "raw_text_fallback"
+                                ctx["skipped"] = False
+                                ctx["skip_reason"] = None
+                            else:
+                                ctx["script"] = ""
+                                ctx["status"] = "skipped_reader_failed"
+                                ctx["model_used"] = None
+                                ctx["reader_error"] = err_txt[:200]
+                            ctx["usage_ok"] = False
 
+            await asyncio.to_thread(_persist_page_progress, pno, ctx)
+            script_ms_total += int((time.perf_counter() - t_s1) * 1000)
             stage1_done += 1
             _report_pipeline_progress(f"Pipelining pages (script {stage1_done}/{total}, voice {stage2_done}/{total})...", pno)
             await tts_queue.put(pno)
 
         async def _tts_worker() -> None:
-            nonlocal stage2_done
+            nonlocal stage2_done, tts_ms_total
             while True:
                 pno = await tts_queue.get()
                 try:
@@ -624,46 +761,79 @@ async def _run_generate_video_job(
                         return
                     if queue_entry:
                         queue_entry.check_cancelled()
+                    t_s2 = time.perf_counter()
                     ctx = page_ctx[pno]
                     script = (ctx["script"] or "").strip()
-                    if ctx.get("skipped") or not script or ctx["status"] in ("skipped", "no_content", "skipped_reader_failed"):
+                    if ctx.get("skipped") or not script or ctx["status"] in ("skipped", "no_content", "skipped_reader_failed", "failed_tts"):
                         ctx["wav_path"] = None
                     else:
+                        tts_hash = (
+                            deepgram_service.compute_tts_cache_key(script, voice_id, speed, expressivity)
+                            if tts_engine != "colab_indextts"
+                            else ""
+                        )
+                        cached_by_hash = (
+                            storage_service.get_cached_page_audio_by_hash(user_id, project_id, pno, tts_hash)
+                            if tts_hash
+                            else None
+                        )
                         try:
                             existing_wav: Optional[Path] = storage_service.get_audio_path(user_id, project_id, pno)
                         except HTTPException:
                             existing_wav = None
 
-                        if not force_regenerate and existing_wav is not None:
+                        if cached_by_hash is not None:
+                            ctx["wav_path"] = cached_by_hash
+                        elif not force_regenerate and existing_wav is not None:
                             ctx["wav_path"] = existing_wav
                         else:
-                            if tts_engine == "colab_indextts":
-                                wav_bytes, dur_sec = await colab_worker_service.synthesize_indextts(
-                                    worker_url=worker_url or "",
-                                    worker_token=worker_token or "",
-                                    text=script,
-                                    lang="EN",
-                                )
-                                dg_meta = {"dg-breaks-applied": "0"}
-                            else:
-                                wav_bytes, dur_sec, dg_meta = await deepgram_service.synthesize_deepgram_flux_detailed(
-                                    api_key=deepgram_key,
-                                    script=script,
-                                    voice_id=voice_id,
-                                    speed=speed,
-                                    expressivity=expressivity,
-                                    page_number=pno,
-                                )
-                            storage_key = storage_service.save_page_audio(user_id, project_id, pno, wav_bytes)
-                            ctx["audio_key"] = storage_key
-                            ctx["duration_sec"] = dur_sec
-                            ctx["wav_path"] = storage_service.get_audio_path(user_id, project_id, pno)
-                            ctx["audio_rebuilt"] = True
                             try:
-                                ctx["dg_breaks_applied"] = int(dg_meta.get("dg-breaks-applied") or 0)
-                            except ValueError:
-                                ctx["dg_breaks_applied"] = 0
+                                if tts_engine == "colab_indextts":
+                                    wav_bytes, dur_sec = await colab_worker_service.synthesize_indextts(
+                                        worker_url=worker_url or "",
+                                        worker_token=worker_token or "",
+                                        text=script,
+                                        lang="EN",
+                                    )
+                                    dg_meta = {"dg-breaks-applied": "0"}
+                                else:
+                                    wav_bytes, dur_sec, dg_meta = await deepgram_service.synthesize_deepgram_flux_detailed(
+                                        api_key=deepgram_key,
+                                        script=script,
+                                        voice_id=voice_id,
+                                        speed=speed,
+                                        expressivity=expressivity,
+                                        page_number=pno,
+                                    )
+                                storage_key = storage_service.save_page_audio(
+                                    user_id,
+                                    project_id,
+                                    pno,
+                                    wav_bytes,
+                                    content_hash=tts_hash or None,
+                                )
+                                ctx["audio_key"] = storage_key
+                                ctx["duration_sec"] = dur_sec
+                                ctx["wav_path"] = storage_service.get_audio_path(user_id, project_id, pno)
+                                ctx["audio_rebuilt"] = True
+                                ctx["status"] = "audio_ready"
+                                try:
+                                    ctx["dg_breaks_applied"] = int(dg_meta.get("dg-breaks-applied") or 0)
+                                except ValueError:
+                                    ctx["dg_breaks_applied"] = 0
+                            except JobCancelledError:
+                                raise
+                            except Exception as exc:
+                                err_txt = str(getattr(exc, "detail", None) or exc)
+                                print(f"[TTS_PAGE_FAIL] project={project_id} page={pno} err={err_txt[:200]}", flush=True)
+                                ctx["wav_path"] = None
+                                ctx["status"] = "failed_tts"
+                                ctx["skipped"] = True
+                                ctx["skip_reason"] = "tts_failed"
+                                ctx["reader_error"] = err_txt[:200]
 
+                    tts_ms_total += int((time.perf_counter() - t_s2) * 1000)
+                    await asyncio.to_thread(_persist_page_progress, pno, ctx)
                     stage2_done += 1
                     _report_pipeline_progress(f"Pipelining pages (voice {stage2_done}/{total}, clips {stage3_done}/{total})...", pno)
                     await clip_queue.put(pno)
@@ -671,7 +841,7 @@ async def _run_generate_video_job(
                     tts_queue.task_done()
 
         async def _clip_worker() -> None:
-            nonlocal stage3_done
+            nonlocal stage3_done, ffmpeg_ms_total
             while True:
                 pno = await clip_queue.get()
                 try:
@@ -679,21 +849,74 @@ async def _run_generate_video_job(
                         return
                     if queue_entry:
                         queue_entry.check_cancelled()
+                    t_s3 = time.perf_counter()
                     ctx = page_ctx[pno]
                     if not ctx.get("skipped"):
                         clip_path = storage_service.get_page_clip_path(user_id, project_id, pno, must_exist=False)
-                        if force_regenerate or ctx.get("audio_rebuilt") or include_subtitles or not clip_path.is_file():
-                            sub_txt = ctx["script"] if include_subtitles else None
-                            clip_dur = await video_service.build_page_clip(
-                                ctx["jpeg"],
-                                ctx.get("wav_path"),
-                                clip_path,
-                                work_dir,
-                                subtitle_text=sub_txt,
+                        clip_hash = hashlib.sha256(
+                            f"{pdf_sha256[:16]}|{ctx.get('script','')}|{canvas_w}x{canvas_h}|{quality}|{voice_id}|{speed:.2f}|{framing}|{include_subtitles}".encode(
+                                "utf-8"
                             )
-                            if not ctx.get("duration_sec"):
-                                ctx["duration_sec"] = clip_dur
-                        clip_paths_by_page[pno] = clip_path
+                        ).hexdigest()
+                        cached_clip = (
+                            None
+                            if force_regenerate
+                            else storage_service.get_cached_clip_by_hash(user_id, project_id, pno, clip_hash)
+                        )
+                        if cached_clip is not None:
+                            clip_path.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(str(cached_clip), str(clip_path))
+                            clip_paths_by_page[pno] = clip_path
+                        elif force_regenerate or ctx.get("audio_rebuilt") or include_subtitles or not clip_path.is_file():
+                            sub_txt = ctx["script"] if include_subtitles else None
+                            try:
+                                png_dpi = 200 if (settings.is_local_demo_mode or quality == "master") else 150
+                                png_max_side = (
+                                    2560
+                                    if (settings.is_local_demo_mode and quality == "crisp")
+                                    else int(q_cfg["max_long_side"])
+                                )
+                                page_img = await asyncio.to_thread(
+                                    pdf_service.render_page_png,
+                                    pdf_path,
+                                    pno,
+                                    png_dpi,
+                                    png_max_side,
+                                )
+                                build_kwargs: dict[str, Any] = {"subtitle_text": sub_txt}
+                                sig_params = inspect.signature(video_service.build_page_clip).parameters
+                                if "quality" in sig_params:
+                                    build_kwargs["quality"] = quality
+                                if "canvas_width" in sig_params:
+                                    build_kwargs["canvas_width"] = canvas_w
+                                if "canvas_height" in sig_params:
+                                    build_kwargs["canvas_height"] = canvas_h
+                                clip_dur = await video_service.build_page_clip(
+                                    page_img,
+                                    ctx.get("wav_path"),
+                                    clip_path,
+                                    work_dir,
+                                    **build_kwargs,
+                                )
+                                del page_img
+                                if not ctx.get("duration_sec"):
+                                    ctx["duration_sec"] = clip_dur
+                                clip_paths_by_page[pno] = clip_path
+                                storage_service.save_cached_clip_by_hash(user_id, project_id, pno, clip_hash, clip_path)
+                            except (JobCancelledError, asyncio.CancelledError):
+                                raise
+                            except Exception as exc:
+                                err_txt = sanitize_db_text(str(getattr(exc, "detail", None) or exc))[:200]
+                                print(f"[CLIP_PAGE_FAIL] project={project_id} page={pno} err={err_txt}", flush=True)
+                                ctx["status"] = "failed_video"
+                                ctx["skipped"] = True
+                                ctx["skip_reason"] = "video_failed"
+                                ctx["reader_error"] = err_txt
+                                clip_failures.append(pno)
+                                await asyncio.to_thread(_persist_page_progress, pno, ctx)
+                        else:
+                            clip_paths_by_page[pno] = clip_path
+                    ffmpeg_ms_total += int((time.perf_counter() - t_s3) * 1000)
                     stage3_done += 1
                     _report_pipeline_progress(f"Rendering video ({stage3_done}/{total})...", pno)
                 finally:
@@ -709,7 +932,7 @@ async def _run_generate_video_job(
             for _ in range(clip_worker_count):
                 await clip_queue.put(None)
             await asyncio.gather(*clip_workers)
-        except Exception:
+        except BaseException:
             for w in (*tts_workers, *clip_workers):
                 if not w.done():
                     w.cancel()
@@ -728,8 +951,8 @@ async def _run_generate_video_job(
                 )
                 if pg is None:
                     pg, _ = _get_or_extract_page(sess, user_id, project_id, pno, commit=False)
-                pg.narration_script = ctx["script"]
-                pg.status = ctx["status"]
+                pg.narration_script = sanitize_db_text(ctx["script"])
+                pg.status = sanitize_db_text(ctx["status"])
                 if ctx.get("model_used"):
                     state["model_used"] = ctx["model_used"]
                 if "usage_ok" in ctx:
@@ -744,7 +967,8 @@ async def _run_generate_video_job(
                 if ctx.get("audio_rebuilt"):
                     pg.audio_url = ctx["audio_key"]
                     pg.duration_sec = ctx["duration_sec"]
-                    pg.status = "audio_ready"
+                    if ctx.get("status") not in ("failed_video", "failed_tts", "skipped_reader_failed"):
+                        pg.status = "audio_ready"
                     _add_usage_log(
                         sess,
                         user_id,
@@ -785,10 +1009,13 @@ async def _run_generate_video_job(
 
         active_pages = [pno for pno in page_nums if pno in clip_paths_by_page]
         if not active_pages:
+            if clip_failures:
+                raise RuntimeError(f"Video rendering failed for page(s) {clip_failures}.")
             first_pno = page_nums[0]
             first_ctx = page_ctx[first_pno]
             clip_path = storage_service.get_page_clip_path(user_id, project_id, first_pno, must_exist=False)
-            await video_service.build_page_clip(first_ctx["jpeg"], first_ctx.get("wav_path"), clip_path, work_dir)
+            first_jpeg = await asyncio.to_thread(pdf_service.render_page_jpeg, pdf_path, first_pno, 1152, 80)
+            await video_service.build_page_clip(first_jpeg, first_ctx.get("wav_path"), clip_path, work_dir)
             clip_paths_by_page[first_pno] = clip_path
             active_pages = [first_pno]
 
@@ -797,7 +1024,21 @@ async def _run_generate_video_job(
             queue_entry.check_cancelled()
         ordered_clips = [clip_paths_by_page[pno] for pno in active_pages]
         final_path = storage_service.get_final_video_path(user_id, project_id, must_exist=False)
+        t_concat = time.perf_counter()
         total_dur = await video_service.concat_page_clips(ordered_clips, final_path, work_dir)
+        ffmpeg_ms_total += int((time.perf_counter() - t_concat) * 1000)
+        peak_temp_bytes = (
+            storage_service.dir_size_bytes(work_dir)
+            + storage_service.dir_size_bytes(final_path.parent / "clips")
+        )
+        print(
+            f"[PDF_PERF] project={project_id} quality={quality} framing={framing} canvas={canvas_w}x{canvas_h} pages={total} "
+            f"script_ms={script_ms_total} tts_ms={tts_ms_total} ffmpeg_ms={ffmpeg_ms_total} "
+            f"gemini_fallbacks={gemini_fallbacks} gemini_retries={gemini_retry_429_503_504} "
+            f"peak_temp_bytes={peak_temp_bytes}",
+            flush=True,
+        )
+        storage_service.cleanup_pdf_clips(user_id, project_id)
 
         vtt_path = final_path.parent / "subtitles.vtt"
         if include_subtitles:
@@ -827,10 +1068,11 @@ async def _run_generate_video_job(
         state["error"] = None
         raise
     except Exception as exc:
-        print(f"[VIDEO_JOB] project={project_id} failed: {type(exc).__name__}: {exc!r}", flush=True)
+        safe_err = sanitize_db_text(f"{type(exc).__name__}: {exc!r}")
+        print(f"[VIDEO_JOB] project={project_id} failed: {safe_err}", flush=True)
         state["state"] = "failed"
         state["stage"] = "Failed"
-        state["error"] = _friendly_pdf_error(exc)
+        state["error"] = sanitize_db_text(_friendly_pdf_error(exc))
         raise RuntimeError(state["error"]) from exc
     finally:
         if db is not None:
@@ -1007,8 +1249,19 @@ def list_pdf_projects(
             .filter(PdfPage.project_id == p.id, PdfPage.audio_url.is_not(None))
             .count()
         )
+        script_count = (
+            db.query(PdfPage)
+            .filter(PdfPage.project_id == p.id, PdfPage.narration_script.is_not(None))
+            .count()
+        )
+        jstate = _PROJECT_JOBS.get(p.id) or {}
         final_ready = storage_service.get_final_video_path(current_user.id, p.id, must_exist=False).is_file()
         qinfo = job_queue.get_status(p.id)
+        is_active = bool(qinfo and qinfo["status"] in ("pending", "processing"))
+        total_p = int(jstate.get("total_pages") or page_count)
+        scripts_done = max(int(jstate.get("scripts_done", 0)), script_count) if is_active else script_count
+        audio_done = max(int(jstate.get("audio_done", 0)), gen_count) if is_active else gen_count
+        clips_done = int(jstate.get("clips_done", 0)) if is_active else (total_p if final_ready else 0)
         desc = (
             f"{page_count}-page document narrated ({gen_count}/{page_count} pages ready)"
             if page_count
@@ -1023,6 +1276,10 @@ def list_pdf_projects(
                 file_size_bytes=f_size,
                 page_count=page_count,
                 generated_pages_count=gen_count,
+                scripts_done=scripts_done,
+                audio_done=audio_done,
+                clips_done=clips_done,
+                total_pages=total_p,
                 queue_status=qinfo["status"] if qinfo else ("completed" if final_ready else "idle"),
                 queue_position=qinfo["queue_position"] if qinfo else None,
                 progress_pct=qinfo["progress_pct"] if qinfo else (100 if final_ready else 0),
@@ -1069,6 +1326,20 @@ def get_pdf_project(
             for pg in pages
         ],
     )
+
+
+@router.patch("/projects/{project_id}", response_model=PdfProjectRenameOut)
+def rename_pdf_project(
+    project_id: str,
+    req: RenamePdfProjectRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> PdfProjectRenameOut:
+    project = _get_user_pdf_project(db, current_user, project_id)
+    project.title = req.title
+    db.commit()
+    db.refresh(project)
+    return PdfProjectRenameOut(id=project.id, title=project.title)
 
 
 @router.delete("/projects/{project_id}")
@@ -1185,11 +1456,35 @@ async def generate_project_video(
             worker_token=worker_token,
             allow_auto_skip=req.auto_skip_boilerplate,
             include_subtitles=req.include_subtitles,
+            quality=req.quality,
+            framing=req.framing,
+            retry_failed_only=req.retry_failed_only,
             queue_entry=qentry,
         ),
         on_cancel_cb=_on_cancel,
     )
     return _build_status_out(db, current_user, project, page_count)
+
+
+@router.post("/projects/{project_id}/retry-failed", response_model=PdfJobStatusOut, status_code=202)
+async def retry_failed_pdf_pages(
+    project_id: str,
+    request: Request,
+    req: Optional[GenerateVideoRequest] = None,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> PdfJobStatusOut:
+    """Retry only failed pages (skipped_reader_failed / failed_tts) while reusing cached completed pages."""
+    payload = req or GenerateVideoRequest()
+    payload.force_regenerate = False
+    payload.retry_failed_only = True
+    return await generate_project_video(
+        project_id=project_id,
+        req=payload,
+        request=request,
+        db=db,
+        current_user=current_user,
+    )
 
 
 @router.post("/projects/{project_id}/cancel", response_model=PdfJobStatusOut)

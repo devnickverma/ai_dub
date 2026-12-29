@@ -7,6 +7,8 @@ interface AuthContextValue {
   user: UserOut | null;
   loading: boolean;
   apiOnline: boolean;
+  dbError: boolean;
+  offline: boolean;
   cloudAiReady: boolean;
   voiceCloningReady: boolean;
   refreshUser: () => Promise<UserOut | null>;
@@ -17,6 +19,8 @@ const AuthContext = createContext<AuthContextValue>({
   user: null,
   loading: true,
   apiOnline: true,
+  dbError: false,
+  offline: false,
   cloudAiReady: false,
   voiceCloningReady: false,
   refreshUser: async () => null,
@@ -40,6 +44,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [user, setUser] = useState<UserOut | null>(null);
   const [loading, setLoading] = useState(true);
   const [apiOnline, setApiOnline] = useState(true);
+  const [dbError, setDbError] = useState(false);
+  const [offline, setOffline] = useState(() =>
+    typeof navigator !== "undefined" ? !navigator.onLine : false
+  );
 
   const refreshUser = useCallback(async () => {
     try {
@@ -83,20 +91,43 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    const onOnline = () => setOffline(false);
+    const onOffline = () => setOffline(true);
+    window.addEventListener("online", onOnline);
+    window.addEventListener("offline", onOffline);
     let active = true;
     const ping = async () => {
       if (typeof document !== "undefined" && document.visibilityState !== "visible") return;
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        if (active) setOffline(true);
+        return;
+      }
       try {
         const res = await api.getHealth();
-        if (active) setApiOnline(res.status === "ok" && res.database === "connected");
-      } catch {
-        if (active) setApiOnline(false);
+        if (active) {
+          setOffline(false);
+          const dbOk = res.database === "connected";
+          setDbError(!dbOk);
+          setApiOnline(res.status === "ok" && dbOk);
+        }
+      } catch (err) {
+        if (!active) return;
+        if (err instanceof ApiError && err.status === 0) {
+          setOffline(true);
+        } else if (err instanceof ApiError && err.status === 500) {
+          setDbError(true);
+          setApiOnline(false);
+        } else {
+          setApiOnline(false);
+        }
       }
     };
     const timer = setInterval(ping, 30000);
     return () => {
       active = false;
       clearInterval(timer);
+      window.removeEventListener("online", onOnline);
+      window.removeEventListener("offline", onOffline);
     };
   }, []);
 
@@ -114,6 +145,8 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         user,
         loading,
         apiOnline,
+        dbError,
+        offline,
         cloudAiReady: Boolean(user?.cloud_ai_ready),
         voiceCloningReady: Boolean(user?.voice_cloning_ready),
         refreshUser,

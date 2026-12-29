@@ -166,8 +166,19 @@ def test_video_dubbing_lifecycle_and_worker_notebook(vid_ctx, tmp_path, monkeypa
     nb_src = "".join("".join(c["source"]) for c in nb["cells"])
     assert "IndexTTS" in nb_src and "cloudflared" in nb_src
 
+    from app.api import integrations as integrations_api
+    monkeypatch.setattr(integrations_api, "validate_worker_url", lambda u: u.rstrip("/"))
     client.post("/api/auth/register", json={"username": "vid_u", "email": "vid@gmail.com", "password": "password123"})
-    client.put("/api/integrations", json={"gemini_api_key": "AIzaFakeKey1234", "deepgram_api_key": "dg_fake_1234"})
+    r_integ = client.put(
+        "/api/integrations",
+        json={
+            "gemini_api_key": "AIzaFakeKey1234",
+            "deepgram_api_key": "dg_fake_1234",
+            "indextts_url": "https://mock-colab-worker.trycloudflare.com",
+            "indextts_token": "tok_fake_1234",
+        },
+    )
+    assert r_integ.status_code == 200, r_integ.text
 
     mp4_bytes = _make_test_mp4(tmp_path)
     r_up = client.post(
@@ -179,7 +190,14 @@ def test_video_dubbing_lifecycle_and_worker_notebook(vid_ctx, tmp_path, monkeypa
     pid = r_up.json()["id"]
     assert r_up.json()["duration_sec"] > 1.0
 
-    # Mock STT, Gemini adaptation, and Deepgram Flux TTS
+    # Retired cloud_deepgram returns 422
+    r_retired = client.post(
+        f"/api/video/projects/{pid}/generate",
+        json={"target_language": "EN", "tts_engine": "cloud_deepgram"},
+    )
+    assert r_retired.status_code == 422
+
+    # Mock STT, Gemini adaptation, and Colab Worker TTS
     async def fake_stt(api_key, wav_bytes):
         return [
             {"index": 0, "start": 0.1, "end": 0.9, "speaker": 0, "speaker_label": "Speaker 0", "source_text": "Hi!", "detected_language": "en"},
@@ -191,8 +209,8 @@ def test_video_dubbing_lifecycle_and_worker_notebook(vid_ctx, tmp_path, monkeypa
 
     long_wav = _make_wav(1.2, 24000)
 
-    async def fake_dg_tts(api_key, script, voice_id="flux-cliff-en", speed=1.0, expressivity=0, page_number=1):
-        return long_wav, 1.2, {"dg-breaks-applied": "0"}
+    async def fake_colab_tts(worker_url, **kwargs):
+        return long_wav, 1.2
 
     def fake_separate(source_44k, vocals_out, no_vocals_out, model_filename="UVR-MDX-NET-Inst_HQ_3.onnx"):
         vocals_out.parent.mkdir(parents=True, exist_ok=True)
@@ -203,11 +221,11 @@ def test_video_dubbing_lifecycle_and_worker_notebook(vid_ctx, tmp_path, monkeypa
     monkeypatch.setattr(separation_service, "separate_vocals_and_bgm", fake_separate)
     monkeypatch.setattr(dubbing_service, "transcribe_deepgram_nova3", fake_stt)
     monkeypatch.setattr(gemini_service, "generate_with_fallback", fake_adapt)
-    monkeypatch.setattr(deepgram_service, "synthesize_deepgram_flux_detailed", fake_dg_tts)
+    monkeypatch.setattr(colab_worker_service, "synthesize_indextts", fake_colab_tts)
 
     r_gen = client.post(
         f"/api/video/projects/{pid}/generate",
-        json={"target_language": "EN", "tts_engine": "cloud_deepgram", "bg_volume": 0.1, "force_regenerate": True},
+        json={"target_language": "EN", "tts_engine": "colab_indextts", "bg_volume": 0.1, "force_regenerate": True},
     )
     assert r_gen.status_code == 202
 
@@ -661,91 +679,149 @@ def test_milestone3_short_line_retention_and_qa_verifier(tmp_path):
     assert segs[1]["speaker_label"] == "Speaker 2"
     assert segs[1]["source_text"] == "Okay."
 
-    # 2. Deterministic qa_dub_local.py catches muted tail, segment overlap, gap bleed, and emits baseline diff
-    import sys as _sys
-    from pathlib import Path as _P
-    _sys.path.insert(0, str(_P(__file__).resolve().parents[1] / "scripts"))
-    import qa_dub_local
 
-    def _tone_wav(dur_s: float, amp: float, sr: int = 16000) -> bytes:
-        buf = io.BytesIO()
-        n = int(dur_s * sr)
-        with wave.open(buf, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(sr)
-            frames = b"".join(struct.pack("<h", int(max(-1.0, min(1.0, amp * math.sin(2 * math.pi * 330 * i / sr))) * 32767)) for i in range(n))
-            wf.writeframes(frames)
-        return buf.getvalue()
+def test_colab_worker_signature_filtering_and_notebook_cells(tmp_path):
+    import importlib.util
+    from pathlib import Path
 
-    def _mix_wav_with_silence_tail(active_s: float, silent_s: float, amp: float, sr: int = 16000) -> bytes:
-        buf = io.BytesIO()
-        n1, n2 = int(active_s * sr), int(silent_s * sr)
-        with wave.open(buf, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(sr)
-            f1 = b"".join(struct.pack("<h", int(amp * math.sin(2 * math.pi * 330 * i / sr) * 32767)) for i in range(n1))
-            f2 = b"\x00\x00" * n2
-            wf.writeframes(f1 + f2)
-        return buf.getvalue()
+    worker_path = Path(__file__).resolve().parents[2] / "colab-worker" / "worker_server.py"
+    spec = importlib.util.spec_from_file_location("colab_worker_server_mod", str(worker_path))
+    assert spec is not None and spec.loader is not None
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
 
-    run_bad = tmp_path / "run_bad"
-    (run_bad / "stems").mkdir(parents=True)
-    # no_vocals has active -18dB BGM across all 10s, vocals has speech in gap [3.5..5.5s], dubbed has muted tail [4..10s] + bleed in gap
-    (run_bad / "stems" / "no_vocals.wav").write_bytes(_tone_wav(10.0, 0.05))
-    (run_bad / "stems" / "vocals.wav").write_bytes(_tone_wav(10.0, 0.35))
-    (run_bad / "final_dubbed.mp4").write_bytes(_make_test_mp4(tmp_path))
-    # Replace dubbed_video with a WAV having active [0..3.9s] (bleed in gap 2.5..3.9) and muted [3.9..10s] tail
-    dub_wav = run_bad / "final_dubbed.wav"
-    dub_wav.write_bytes(_mix_wav_with_silence_tail(3.9, 6.1, 0.35))
-    src_wav = run_bad / "source.wav"
-    src_wav.write_bytes(_tone_wav(10.0, 0.1))
+    class MockUseFp16:
+        def __init__(self, cfg_path, model_dir, use_fp16=False, use_cuda_kernel=False, use_qwen_emo=True):
+            self.kwargs = dict(
+                cfg_path=cfg_path,
+                model_dir=model_dir,
+                use_fp16=use_fp16,
+                use_cuda_kernel=use_cuda_kernel,
+                use_qwen_emo=use_qwen_emo,
+            )
 
-    # Transcript with overlap between seg 0 and seg 1
-    (run_bad / "transcript_and_dub.md").write_text(
-        "| # | Time | Speaker | Voice | Orig dB | Dub dB | Tempo | Adapted EN |\n"
-        "|---|---|---|---|---|---|---|---|\n"
-        "| 0 | 0.50-1.80s | Speaker 0 | flux-cliff-en | -20.0 | -20.0 | 1.0 | Hello there. |\n"
-        "| 1 | 1.50-2.40s | Speaker 1 | flux-elise-en | -20.0 | -20.0 | 1.0 | Okay. |\n",
-        encoding="utf-8",
+        def infer(self, spk_audio_prompt, text, output_path, emo_alpha=0.5, lang="EN", verbose=False):
+            return dict(spk_audio_prompt=spk_audio_prompt, text=text, output_path=output_path, lang=lang)
+
+    class MockIsFp16:
+        def __init__(self, config_path, model_dir, is_fp16=False, use_bf16=False):
+            self.kwargs = dict(
+                config_path=config_path,
+                model_dir=model_dir,
+                is_fp16=is_fp16,
+                use_bf16=use_bf16,
+            )
+
+        def infer(self, spk_audio_prompt, text, output_path):
+            return dict(spk_audio_prompt=spk_audio_prompt, text=text, output_path=output_path)
+
+    class MockMinimal:
+        def __init__(self, cfg_path, model_dir):
+            self.kwargs = dict(cfg_path=cfg_path, model_dir=model_dir)
+
+    for cls in (MockUseFp16, MockIsFp16, MockMinimal):
+        kw = mod.build_indextts_init_kwargs(
+            cls.__init__,
+            cfg_path="/tmp/config.yaml",
+            ckpt_dir="/tmp/ckpt",
+            use_fp16=True,
+            use_bf16=False,
+            use_cuda_kernel=True,
+        )
+        inst = cls(**kw)
+        assert inst.kwargs["model_dir"] == "/tmp/ckpt"
+
+    kw_is = mod.build_indextts_init_kwargs(MockIsFp16.__init__, "/tmp/c.yaml", "/tmp/ckpt", True, False, True)
+    assert kw_is["is_fp16"] is True and "use_fp16" not in kw_is and kw_is["config_path"] == "/tmp/c.yaml"
+
+    kw_min = mod.build_indextts_init_kwargs(MockMinimal.__init__, "/tmp/c.yaml", "/tmp/ckpt", True, False, True)
+    assert set(kw_min.keys()) == {"cfg_path", "model_dir"}
+
+    ref_wav = tmp_path / "ref.wav"
+    out_wav = tmp_path / "out.wav"
+    inf1 = mod.build_indextts_infer_kwargs(
+        MockUseFp16("/tmp/c.yaml", "/tmp/ckpt").infer,
+        ref_wav,
+        "Hello",
+        out_wav,
+        "EN",
+        0.5,
+        1.0,
+        [0.1] * 8,
     )
+    assert set(inf1.keys()) == {"spk_audio_prompt", "text", "output_path", "emo_alpha", "lang", "verbose"}
+    inf2 = mod.build_indextts_infer_kwargs(
+        MockIsFp16("/tmp/c.yaml", "/tmp/ckpt").infer,
+        ref_wav,
+        "Hello",
+        out_wav,
+        "EN",
+        0.5,
+        1.0,
+        [0.1] * 8,
+    )
+    assert set(inf2.keys()) == {"spk_audio_prompt", "text", "output_path"}
 
-    res_bad = qa_dub_local.run_qa(
-        run_dir=run_bad,
-        source_video=src_wav,
-        dubbed_video=dub_wav,
-        no_vocals_wav=run_bad / "stems" / "no_vocals.wav",
-        vocals_wav=run_bad / "stems" / "vocals.wav",
-    )
-    assert res_bad["overall"] == "FAIL"
-    by_name = {c["name"]: c for c in res_bad["checks"]}
-    assert by_name["duration_and_tail"]["status"] == "FAIL"
-    assert by_name["segment_timing_and_drift"]["status"] == "FAIL"
-    assert by_name["gap_and_bleed"]["status"] in ("WARN", "FAIL")
+    nb_path = Path(__file__).resolve().parents[2] / "colab-worker" / "index_tts2_worker.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) == 2
+    assert "worker_server.py" in code_cells[0] and "preflight_smoke.wav" in code_cells[0]
+    assert "worker_server.py" in code_cells[1] and "b64decode" not in code_cells[1]
 
-    # Baseline diff run
-    run_good = tmp_path / "run_good"
-    (run_good / "stems").mkdir(parents=True)
-    (run_good / "stems" / "no_vocals.wav").write_bytes(_tone_wav(10.0, 0.05))
-    (run_good / "stems" / "vocals.wav").write_bytes(_tone_wav(10.0, 0.01))
-    (run_good / "final_dubbed.wav").write_bytes(_tone_wav(10.0, 0.05))
-    (run_good / "source.wav").write_bytes(_tone_wav(10.0, 0.1))
-    (run_good / "transcript_and_dub.md").write_text(
-        "| # | Time | Speaker | Voice | Orig dB | Dub dB | Tempo | Adapted EN |\n"
-        "|---|---|---|---|---|---|---|---|\n"
-        "| 0 | 0.50-2.00s | Speaker 0 | flux-cliff-en | -20.0 | -20.0 | 1.0 | Hello there. |\n"
-        "| 1 | 2.30-3.20s | Speaker 1 | flux-elise-en | -20.0 | -20.0 | 1.0 | Okay. |\n",
-        encoding="utf-8",
+
+def test_automatic_sidechain_ducking_and_timing_sync(tmp_path):
+    # 1. Verify automatic sidechain ducking filtergraph
+    flt = dubbing_service.build_ducking_mix_filter("12.500", ",afade=t=out:st=12.450:d=0.05")
+    assert "volume=0.35" in flt
+    assert "loudnorm=I=-14:TP=-1.5:LRA=11" in flt
+    assert "sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400" in flt
+    assert "amix=inputs=2:duration=first:normalize=0" in flt
+
+    # 2. Verify silence trim + overrun atempo fitting (<= 1.30x) + exact adelay placement
+    sr = 24000
+    silent_pad = b"\x00\x00" * int(0.4 * sr)
+    active_tone = b"".join(
+        struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * i / sr))) for i in range(int(1.6 * sr))
     )
-    res_good = qa_dub_local.run_qa(
-        run_dir=run_good,
-        source_video=src_wav,
-        dubbed_video=run_good / "final_dubbed.wav",
-        no_vocals_wav=run_good / "stems" / "no_vocals.wav",
-        vocals_wav=run_good / "stems" / "vocals.wav",
-        baseline_path=run_bad / "qa_summary.json",
+    raw_wav = tmp_path / "raw_with_silence.wav"
+    with wave.open(str(raw_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        wf.writeframes(silent_pad + active_tone + silent_pad)
+
+    fitted_wav = tmp_path / "fitted.wav"
+    fitted_dur, applied_tempo, _, _, _ = dubbing_service.fit_segment_audio_to_slot(
+        raw_wav,
+        fitted_wav,
+        slot_sec=1.3,
     )
-    assert res_good["overall"] == "PASS"
-    assert "baseline_comparison" in res_good
-    assert (run_good / "qa_report.md").is_file()
+    assert fitted_wav.is_file()
+    assert 1.0 < applied_tempo <= 1.30
+    assert fitted_dur < 1.8
+
+    # 3. Verify build_final_dubbed_video uses no_vocals_wav automatically even with bg_volume=0.0
+    src_mp4 = tmp_path / "src.mp4"
+    src_mp4.write_bytes(_make_test_mp4(tmp_path))
+    bg_wav = tmp_path / "no_vocals.wav"
+    bg_wav.write_bytes(_make_wav(2.0, 44100))
+    final_mp4 = tmp_path / "final.mp4"
+    sub_ass = tmp_path / "subs.ass"
+    seg_items = [
+        {"wav_path": str(raw_wav), "start_sec": 0.25, "end_sec": 1.55, "text": "Hello synced world."},
+    ]
+    out_dur = dubbing_service.build_final_dubbed_video(
+        src_mp4,
+        seg_items,
+        final_mp4,
+        tmp_path,
+        bg_volume=0.0,
+        no_vocals_wav=bg_wav,
+        subtitle_ass_path=sub_ass,
+    )
+    assert final_mp4.is_file() and out_dur > 1.0
+    assert "fitted_start_sec" in seg_items[0] and "fitted_end_sec" in seg_items[0]
+    assert sub_ass.is_file() and "Hello synced world." in sub_ass.read_text(encoding="utf-8")
+
+

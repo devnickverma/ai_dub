@@ -28,6 +28,10 @@ class PdfProjectSummaryOut(BaseModel):
     file_size_bytes: Optional[int] = None
     page_count: int
     generated_pages_count: int
+    scripts_done: int = 0
+    audio_done: int = 0
+    clips_done: int = 0
+    total_pages: int = 0
     queue_status: str = "idle"
     queue_position: Optional[int] = None
     progress_pct: int = 0
@@ -51,6 +55,10 @@ class PdfProjectDetailOut(BaseModel):
     status: str
     page_count: int
     generated_pages_count: int
+    scripts_done: int = 0
+    audio_done: int = 0
+    clips_done: int = 0
+    total_pages: int = 0
     created_at: datetime
     pages: list[PdfPageSummaryOut]
 
@@ -71,6 +79,17 @@ class PdfPageOut(BaseModel):
     cached: bool = False
     model_used: Optional[str] = None
     fallback_attempts: list[dict[str, str]] = []
+
+
+class RenamePdfProjectRequest(BaseModel):
+    model_config = {"str_strip_whitespace": True, "extra": "forbid"}
+
+    title: str = Field(min_length=1, max_length=255)
+
+
+class PdfProjectRenameOut(BaseModel):
+    id: str
+    title: str
 
 
 class PrepareScriptRequest(BaseModel):
@@ -113,6 +132,8 @@ DocTypeOption = Literal[
 
 
 DetailLevelOption = Literal["concise", "moderate", "descriptive"]
+VideoQualityOption = Literal["draft", "balanced", "crisp", "master"]
+FramingModeOption = Literal["auto", "fit_page", "16:9"]
 
 
 class DocProfileSummaryOut(BaseModel):
@@ -131,18 +152,21 @@ TtsEngineOption = Literal["cloud_deepgram", "colab_indextts"]
 class GenerateVideoRequest(BaseModel):
     start_page: Optional[int] = Field(default=None, ge=1)
     end_page: Optional[int] = Field(default=None, ge=1)
-    voice_id: str = "flux-cliff-en"
+    voice_id: str = "aura-2-thalia-en"
     tts_engine: TtsEngineOption = "cloud_deepgram"
     expressivity: Optional[int] = Field(default=0, ge=-2, le=2)
     speed: float = Field(default=1.0, ge=0.5, le=1.5)
     mode: Literal["auto", "exact", "clean", "manga"] = "auto"
     doc_type: DocTypeOption = "auto"
     detail_level: DetailLevelOption = "moderate"
+    quality: VideoQualityOption = "crisp"
+    framing: FramingModeOption = "auto"
     skip_pages: Optional[str] = Field(default=None, max_length=255)
     auto_skip_boilerplate: bool = False
     include_subtitles: bool = True
     custom_brief: Optional[str] = Field(default=None, max_length=500)
     force_regenerate: bool = False
+    retry_failed_only: bool = False
 
 
 class RegeneratePageRequest(BaseModel):
@@ -187,6 +211,9 @@ class PdfJobStatusOut(BaseModel):
     eta_seconds: Optional[int] = None
     current_page: int = 0
     total_pages: int = 0
+    scripts_done: int = 0
+    audio_done: int = 0
+    clips_done: int = 0
     start_page: int = 1
     end_page: int = 1
     percent: int = 0
@@ -196,5 +223,6 @@ class PdfJobStatusOut(BaseModel):
     video_duration_sec: Optional[float] = None
     video_updated_at: Optional[datetime] = None
     error: Optional[str] = None
+    failed_pages: list[int] = []
     doc_profile: Optional[DocProfileSummaryOut] = None
     pages: list[PdfPageStatusOut] = []

@@ -37,31 +37,31 @@ DOC_TYPE_PRESETS: dict[str, dict[str, Any]] = {
     "manga_comic": {
         "tone": "dramatic_cinematic",
         "reading_order": "rtl",
-        "suggested_expressivity": 0,
+        "suggested_expressivity": 1,
         "narration_rules": "Weave visual action, facial expressions, mood/SFX, and dialogue naturally; skip copyright/ISBN boilerplate.",
     },
     "fiction_storybook": {
         "tone": "warm_storytelling",
         "reading_order": "ltr",
-        "suggested_expressivity": 0,
+        "suggested_expressivity": 1,
         "narration_rules": "Warm immersive audiobook cadence with natural dialogue and scene-setting; skip legal/copyright pages.",
     },
     "educational_textbook": {
         "tone": "informative_engaging",
         "reading_order": "ltr",
-        "suggested_expressivity": -1,
+        "suggested_expressivity": 0,
         "narration_rules": "Clear teacher tone; explain diagrams and flowcharts visually; speak math formulas in plain English.",
     },
     "notes_study": {
         "tone": "concise_study",
         "reading_order": "ltr",
-        "suggested_expressivity": -1,
+        "suggested_expressivity": 0,
         "narration_rules": "Turn bullet fragments, arrows, and handwritten scans into clean flowing study recaps without guessing illegible words.",
     },
     "research_report": {
         "tone": "analytical_clear",
         "reading_order": "ltr",
-        "suggested_expressivity": -1,
+        "suggested_expressivity": 0,
         "narration_rules": "Lead with key takeaways; interpret charts and tables into spoken insights; skip DOI/copyright and pure reference dumps.",
     },
     "business_slides": {
@@ -73,7 +73,7 @@ DOC_TYPE_PRESETS: dict[str, dict[str, Any]] = {
     "qa_worksheet": {
         "tone": "quiz_interactive",
         "reading_order": "ltr",
-        "suggested_expressivity": -1,
+        "suggested_expressivity": 0,
         "narration_rules": "Read each question clearly, insert a {pause:{duration_ms:1000}} thinking pause, then state the answer calmly.",
     },
     "exact_verbatim": {

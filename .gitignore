@@ -6,6 +6,8 @@
 *.webm
 *.wav
 *.mp3
+!frontend/public/voice-samples/*.mp3
+!frontend/public/voice-samples/expressivity/*.mp3
 *.flac
 
 # Virtual environments & caches
@@ -30,8 +32,14 @@ demo/
 .models/
 checkpoints/
 backend/storage/
+backend/app/storage/
 *.db
+*.db-wal
+*.db-shm
+ai_dub.db*
 *.sqlite*
+*.log
+tmp/
 
 # Secrets & environment
 .env
@@ -40,6 +48,8 @@ backend/storage/
 .ai_dub_jwt_secret
 backend/.env
 frontend/.env.local
+*.key
+*.pem
 !.env.example
 !backend/.env.example
 !frontend/.env.example
@@ -47,9 +57,16 @@ frontend/.env.local
 # Frontend build artifacts
 frontend/node_modules/
 frontend/.next/
+frontend/out/
+frontend/*.tsbuildinfo
 
 # OS / IDE clutter
 .DS_Store
 Thumbs.db
 .vscode/
 .idea/
+
+# Local AI IDE agent skills (never commit)
+.agents/
+.agent/
+skills-lock.json

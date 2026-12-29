@@ -243,6 +243,7 @@ def test_pipelined_pdf_order_and_subtitles_toggle(v3_ctx, monkeypatch):
         work_dir: Path,
         silent_seconds: float = 2.0,
         subtitle_text: str = "",
+        quality: str = "balanced",
     ):
         clip_out_path.parent.mkdir(parents=True, exist_ok=True)
         clip_out_path.write_bytes(b"FAKE_MP4_CLIP")
@@ -325,16 +326,23 @@ def test_video_custom_time_range_validation_and_voices_catalog(v3_ctx, monkeypat
     # End <= Start -> 400
     r_bad1 = client.post(
         f"/api/video/projects/{vid}/generate",
-        json={"tts_engine": "cloud_deepgram", "clip_start_sec": 15.0, "clip_end_sec": 10.0},
+        json={"tts_engine": "colab_indextts", "clip_start_sec": 15.0, "clip_end_sec": 10.0},
     )
     assert r_bad1.status_code == 400
 
     # End > Duration -> 400
     r_bad2 = client.post(
         f"/api/video/projects/{vid}/generate",
-        json={"tts_engine": "cloud_deepgram", "clip_start_sec": 5.0, "clip_end_sec": 99.0},
+        json={"tts_engine": "colab_indextts", "clip_start_sec": 5.0, "clip_end_sec": 99.0},
     )
     assert r_bad2.status_code == 400
+
+    # Retired cloud_deepgram engine -> 422
+    r_retired = client.post(
+        f"/api/video/projects/{vid}/generate",
+        json={"tts_engine": "cloud_deepgram"},
+    )
+    assert r_retired.status_code == 422
 
     # Voices catalog returns Deepgram only (Pocket TTS removed)
     r_cat = client.get("/api/voices/catalog")
@@ -342,7 +350,8 @@ def test_video_custom_time_range_validation_and_voices_catalog(v3_ctx, monkeypat
     engines = {e["id"]: e for e in r_cat.json()["engines"]}
     assert "local_pocket_tts" not in engines
     assert "cloud_deepgram" in engines
-    assert engines["cloud_deepgram"]["name"] == "Deepgram"
+    assert engines["cloud_deepgram"]["name"] == "Deepgram Aura-2"
+    assert "deepgram_flux" in engines
 
 
 def test_duplicate_upload_auto_rename(v3_ctx, monkeypatch):
@@ -433,3 +442,729 @@ def test_cors_preflight_options_pdf_and_video(v3_ctx):
         assert r_opt.status_code == 200, (path, r_opt.text)
         assert r_opt.headers.get("access-control-allow-origin") == origin
         assert r_opt.headers.get("access-control-allow-credentials") == "true"
+
+
+def test_pdf_3stage_counters_female_casting_subtitle_escape_and_eta(v3_ctx):
+    from app.api.voices import DEEPGRAM_CATALOG
+    from app.services import dubbing_service, job_queue as jq_mod
+
+    # 1. Expanded Deepgram male & female voice roster
+    males = [v for v in DEEPGRAM_CATALOG if v["gender"] == "male"]
+    females = [v for v in DEEPGRAM_CATALOG if v["gender"] == "female"]
+    assert len(males) >= 6 and len(females) >= 6
+
+    # 2. Female voice casting never assigns a male voice
+    profs = {
+        "Speaker 0": {"median_f0_hz": 115.0, "inferred_gender": "male", "age_group": "adult"},
+        "Speaker 1": {"median_f0_hz": 205.0, "inferred_gender": "female", "age_group": "young_adult"},
+        "Speaker 2": {"median_f0_hz": 240.0, "inferred_gender": "female", "age_group": "teen"},
+    }
+    assigned = dubbing_service.assign_voices_from_profiles(profs)
+    male_ids = {v["id"] for v in males}
+    female_ids = {v["id"] for v in females}
+    assert assigned["Speaker 0"]["voice_id"] in male_ids
+    assert assigned["Speaker 1"]["voice_id"] in female_ids
+    assert assigned["Speaker 2"]["voice_id"] in female_ids
+
+    # 3. Subtitle filter escaping for special chars
+    p = Path("C:/tmp/dir [1]/sub's,test.ass")
+    flt = subtitle_service.ffmpeg_ass_filter(p)
+    assert flt.startswith("ass=filename='")
+    assert "\\:" in flt and "\\'" in flt and "\\[" in flt and "\\]" in flt and "\\," in flt
+
+    # 4. Adaptive ETA keeps >= 5s finalizing buffer while processing
+    q = jq_mod.SharedJobQueue()
+    entry = q.enqueue("eta-test", "pdf", 12, lambda _e: None)
+    entry.status = "processing"
+    entry.started_at = 1.0
+    q.update_progress("eta-test", 95, "Finalizing...")
+    assert entry.eta_seconds >= 5
+
+    # 5. PdfJobStatusOut & PdfProjectSummaryOut expose 3-stage counters
+    client, _SessionMaker, _storage_dir = v3_ctx
+    _signup_and_add_keys(client, "cnt_user", "cnt@gmail.com")
+    r_up = client.post(
+        "/api/pdf/projects",
+        files={"file": ("cnt.pdf", _make_sample_pdf_bytes(2), "application/pdf")},
+        data={"title": "Counter Test"},
+    )
+    assert r_up.status_code == 200
+    pid = r_up.json()["id"]
+    st = client.get(f"/api/pdf/projects/{pid}/status").json()
+    for field in ("scripts_done", "audio_done", "clips_done", "total_pages"):
+        assert field in st
+    summary = client.get("/api/pdf/projects").json()[0]
+    for field in ("scripts_done", "audio_done", "clips_done", "total_pages"):
+        assert field in summary
+
+
+def test_pdf_and_video_project_rename_validation_and_ownership(v3_ctx, monkeypatch):
+    client, _SessionMaker, _storage_dir = v3_ctx
+    _signup_and_add_keys(client, "rename_owner", "rename_owner@gmail.com")
+
+    # 1. Create a PDF project
+    r_pdf = client.post(
+        "/api/pdf/projects",
+        files={"file": ("doc.pdf", _make_sample_pdf_bytes(1), "application/pdf")},
+        data={"title": "Original PDF"},
+    )
+    assert r_pdf.status_code == 200, r_pdf.text
+    pdf_id = r_pdf.json()["id"]
+
+    # Empty / whitespace-only title rejected with 422
+    r_empty = client.patch(f"/api/pdf/projects/{pdf_id}", json={"title": "   "})
+    assert r_empty.status_code == 422
+
+    # Valid rename persists
+    r_ok = client.patch(f"/api/pdf/projects/{pdf_id}", json={"title": "  Renamed PDF  "})
+    assert r_ok.status_code == 200, r_ok.text
+    assert r_ok.json() == {"id": pdf_id, "title": "Renamed PDF"}
+    assert client.get("/api/pdf/projects").json()[0]["title"] == "Renamed PDF"
+
+    # 2. Create a Video project (stub ffprobe/poster)
+    from app.services import dubbing_service
+
+    monkeypatch.setattr(
+        dubbing_service,
+        "probe_video_metadata",
+        lambda _p: {"duration_sec": 5.0, "width": 640, "height": 360, "fps": 24.0, "has_audio": True},
+    )
+    monkeypatch.setattr(dubbing_service, "generate_poster_jpeg", lambda _src, dst: dst.write_bytes(b"JPG"))
+
+    r_vid = client.post(
+        "/api/video/projects",
+        files={"file": ("clip.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4")},
+        data={"title": "Original Video"},
+    )
+    assert r_vid.status_code == 200, r_vid.text
+    vid_id = r_vid.json()["id"]
+
+    # Empty / whitespace-only title rejected with 422
+    r_v_empty = client.patch(f"/api/video/projects/{vid_id}", json={"title": ""})
+    assert r_v_empty.status_code == 422
+
+    # Valid rename persists
+    r_v_ok = client.patch(f"/api/video/projects/{vid_id}", json={"title": "Renamed Video"})
+    assert r_v_ok.status_code == 200, r_v_ok.text
+    assert r_v_ok.json() == {"id": vid_id, "title": "Renamed Video"}
+    assert client.get("/api/video/projects").json()[0]["title"] == "Renamed Video"
+
+    # 3. Ownership check: another user cannot rename owner's projects
+    client.post("/api/auth/logout")
+    _signup_and_add_keys(client, "rename_other", "rename_other@gmail.com")
+    r_other_pdf = client.patch(f"/api/pdf/projects/{pdf_id}", json={"title": "Hijacked"})
+    assert r_other_pdf.status_code in (403, 404)
+    r_other_vid = client.patch(f"/api/video/projects/{vid_id}", json={"title": "Hijacked"})
+    assert r_other_vid.status_code in (403, 404)
+
+
+def test_flux_voice_catalog_defaults_mapper_and_preview_cache(v3_ctx, monkeypatch):
+    from app.api.voices import DEEPGRAM_CATALOG
+    from app.services import deepgram_service
+
+    # 1. Verified 32-voice Aura-2 roster (16 Female, 16 Male), default = aura-2-thalia-en
+    assert len(DEEPGRAM_CATALOG) == 32
+    assert len(deepgram_service.DEEPGRAM_FLUX_VOICES) == 32
+    assert deepgram_service.DEFAULT_FLUX_VOICE == "aura-2-thalia-en"
+    females = [v for v in DEEPGRAM_CATALOG if v["gender"] == "female"]
+    males = [v for v in DEEPGRAM_CATALOG if v["gender"] == "male"]
+    assert len(females) == 16 and len(males) == 16
+    for v in DEEPGRAM_CATALOG:
+        assert v["id"].startswith("aura-2-") and v["id"].endswith("-en")
+
+    # 2. Legacy IDs map strictly to same-gender verified Aura-2 voices
+    female_ids = {v["id"] for v in females}
+    male_ids = {v["id"] for v in males}
+    assert deepgram_service.resolve_flux_voice_id("flux-luna-en") in female_ids
+    assert deepgram_service.resolve_flux_voice_id("aura-asteria-en") in female_ids
+    assert deepgram_service.resolve_flux_voice_id("aura-2-thalia-en") in female_ids
+    assert deepgram_service.resolve_flux_voice_id("flux-tanner-en") in male_ids
+    assert deepgram_service.resolve_flux_voice_id("aura-orion-en") in male_ids
+    assert deepgram_service.resolve_flux_voice_id("aura-2-apollo-en") in male_ids
+
+    # 3. POST /api/voices/preview & GET /api/voices/sample/{voice_id} cache cleanly
+    client, _SessionMaker, storage_dir = v3_ctx
+    _signup_and_add_keys(client, "voice_prev_user", "voiceprev@gmail.com")
+
+    from app.api import voices as voices_api
+
+    monkeypatch.setattr(voices_api, "_public_voice_samples_dir", lambda: storage_dir / "empty_public_samples")
+
+    synth_calls: list[tuple[str, float, int]] = []
+
+    async def fake_mp3(api_key, script, voice_id="flux-sienna-en", speed=1.0, expressivity=0):
+        synth_calls.append((voice_id, speed, expressivity))
+        return b"ID3\x04\x00\x00\x00\x00\x00\x00FAKE_MP3_BYTES_" + b"x" * 200
+
+    monkeypatch.setattr(deepgram_service, "synthesize_deepgram_flux_mp3", fake_mp3)
+
+    # Uncached sample returns 404 before first preview
+    r_missing = client.get("/api/voices/sample/flux-sienna-en")
+    assert r_missing.status_code == 404
+
+    # First preview synthesizes and caches default MP3
+    r_prev1 = client.post(
+        "/api/voices/preview",
+        json={"voice_id": "flux-sienna-en", "speed": 1.0, "expressivity": 0},
+    )
+    assert r_prev1.status_code == 200, r_prev1.text
+    assert r_prev1.headers.get("content-type", "").startswith("audio/mpeg")
+    assert len(synth_calls) == 1
+
+    # Second default preview & GET /api/voices/sample/{voice_id} hit disk cache (zero extra synth calls)
+    r_prev2 = client.post(
+        "/api/voices/preview",
+        json={"voice_id": "flux-sienna-en", "speed": 1.0, "expressivity": 0},
+    )
+    assert r_prev2.status_code == 200
+    assert len(synth_calls) == 1
+
+    r_sample = client.get("/api/voices/sample/flux-sienna-en")
+    assert r_sample.status_code == 200
+    assert r_sample.headers.get("content-type", "").startswith("audio/mpeg")
+
+    # Custom speed/expressivity uses separate hash cache
+    r_custom = client.post(
+        "/api/voices/preview",
+        json={"voice_id": "flux-jordan-en", "speed": 1.15, "expressivity": 1},
+    )
+    assert r_custom.status_code == 200
+    assert len(synth_calls) == 2
+    assert synth_calls[1] == ("aura-2-apollo-en", 1.15, 1)
+
+
+def test_pdf_quality_presets_audio_hash_cache_temp_cleanup_and_queueing(v3_ctx, monkeypatch):
+    import os
+    import time
+    from app.schemas.pdf import GenerateVideoRequest
+    from app.services import deepgram_service, storage_service, video_service
+    from app.services.job_queue import SharedJobQueue
+
+    # 1. Quality preset validation & defaults
+    req_default = GenerateVideoRequest()
+    assert req_default.quality == "crisp"
+    for q in ("draft", "balanced", "crisp"):
+        req_q = GenerateVideoRequest(quality=q)
+        cfg = video_service.get_quality_preset(req_q.quality)
+        assert int(cfg["max_long_side"]) >= 1152
+        assert int(cfg["crf"]) in (18, 19, 22, 27)
+
+    # 2. Audio hash cache reuse + temp clip & stale temp cleanup
+    client, _SessionMaker, storage_dir = v3_ctx
+    uid = "00000000-0000-0000-0000-000000000001"
+    pid = "00000000-0000-0000-0000-000000000002"
+    h1 = deepgram_service.compute_tts_cache_key("Hello world.", "flux-sienna-en", 1.0, 0)
+    h2 = deepgram_service.compute_tts_cache_key("Hello world.", "flux-sienna-en", 1.15, 0)
+    assert h1 != h2
+
+    storage_service.save_page_audio(uid, pid, 1, _make_dummy_wav(0.2), content_hash=h1)
+    assert storage_service.get_cached_page_audio_by_hash(uid, pid, 1, h1) is not None
+    assert storage_service.get_cached_page_audio_by_hash(uid, pid, 1, h2) is None
+
+    clip_p = storage_service.get_page_clip_path(uid, pid, 1, must_exist=False)
+    clip_p.write_bytes(b"TEMP_CLIP")
+    assert clip_p.is_file()
+    storage_service.cleanup_pdf_clips(uid, pid)
+    assert not clip_p.parent.exists()
+
+    stale_work = storage_dir / "users" / uid / "projects" / pid / "work"
+    stale_work.mkdir(parents=True, exist_ok=True)
+    (stale_work / "frame.jpg").write_bytes(b"123")
+    old_ts = time.time() - 7200
+    os.utime(stale_work, (old_ts, old_ts))
+    removed = storage_service.cleanup_stale_temp_dirs(max_age_seconds=3600)
+    assert removed >= 1
+    assert not stale_work.exists()
+
+    # 3. Single-concurrency SharedJobQueue enforces max 1 active heavy job
+    q = SharedJobQueue()
+    e1 = q.enqueue("job-1", "pdf", 10, lambda _e: None)
+    e2 = q.enqueue("job-2", "pdf", 10, lambda _e: None)
+    assert e1.status == "pending"
+    assert e2.status == "pending"
+    assert q.get_status("job-1")["queue_position"] == 1
+    assert q.get_status("job-2")["queue_position"] == 2
+
+
+def test_per_page_tts_fault_isolation_and_retry_failed_endpoint(v3_ctx, monkeypatch):
+    client, _SessionMaker, _storage_dir = v3_ctx
+    _signup_and_add_keys(client, "fault_iso_user", "faultiso@gmail.com")
+
+    from app.core.config import settings
+    from app.services import deepgram_service, gemini_service, video_service
+
+    # Concurrency clamped 1..15
+    assert 1 <= settings.effective_deepgram_tts_concurrency <= 15
+
+    r_up = client.post(
+        "/api/pdf/projects",
+        files={"file": ("three_pages.pdf", _make_sample_pdf_bytes(3), "application/pdf")},
+        data={"title": "Fault Isolation Book"},
+    )
+    assert r_up.status_code == 200, r_up.text
+    pid = r_up.json()["id"]
+
+    async def fake_profile(**kwargs):
+        return {
+            "doc_type": "book",
+            "title_guess": "Fault Isolation Book",
+            "language_hint": "en",
+            "reading_order": "ltr",
+            "narration_style_hint": "calm",
+            "skip_pages": [],
+        }
+
+    async def fake_prepare(api_key, raw_text, page_number=0, **kwargs):
+        return f"Page {page_number} script.", "clear", "script_ready", "gemini-mock", []
+
+    fail_page_2 = True
+    tts_calls: list[int] = []
+
+    async def fake_tts(api_key, script, page_number=0, **kwargs):
+        tts_calls.append(page_number)
+        if page_number == 2 and fail_page_2:
+            raise RuntimeError("Simulated Deepgram page 2 failure")
+        return _make_dummy_wav(0.25), 0.25, {"dg-breaks-applied": "0"}
+
+    async def fake_build_clip(
+        page_jpeg: bytes,
+        wav_path: Path,
+        clip_out_path: Path,
+        work_dir: Path,
+        silent_seconds: float = 2.0,
+        subtitle_text: str = "",
+        quality: str = "balanced",
+    ):
+        clip_out_path.parent.mkdir(parents=True, exist_ok=True)
+        clip_out_path.write_bytes(b"FAKE_MP4")
+        return 0.25
+
+    async def fake_concat(clip_paths: list[Path], final_mp4_path: Path, work_dir: Path) -> float:
+        final_mp4_path.parent.mkdir(parents=True, exist_ok=True)
+        final_mp4_path.write_text(",".join(p.stem for p in clip_paths), encoding="utf-8")
+        return 0.5
+
+    monkeypatch.setattr(gemini_service, "profile_document", fake_profile)
+    monkeypatch.setattr(gemini_service, "prepare_page_narration", fake_prepare)
+    monkeypatch.setattr(deepgram_service, "synthesize_deepgram_flux_detailed", fake_tts)
+    monkeypatch.setattr(video_service, "build_page_clip", fake_build_clip)
+    monkeypatch.setattr(video_service, "concat_page_clips", fake_concat)
+
+    r_gen = client.post(f"/api/pdf/projects/{pid}/generate", json={"include_subtitles": False})
+    assert r_gen.status_code == 202, r_gen.text
+
+    import time
+
+    for _ in range(40):
+        st = client.get(f"/api/pdf/projects/{pid}/status").json()
+        if st["state"] != "running":
+            break
+        time.sleep(0.05)
+
+    st = client.get(f"/api/pdf/projects/{pid}/status").json()
+    assert st["state"] == "completed"
+    assert st["video_ready"] is True
+    assert st["failed_pages"] == [2]
+
+    # Retry failed pages only -> re-runs page 2 without re-synthesizing pages 1 & 3
+    fail_page_2 = False
+    tts_calls.clear()
+    r_retry = client.post(f"/api/pdf/projects/{pid}/retry-failed", json={"include_subtitles": False})
+    assert r_retry.status_code == 202, r_retry.text
+
+    for _ in range(40):
+        st2 = client.get(f"/api/pdf/projects/{pid}/status").json()
+        if st2["state"] != "running":
+            break
+        time.sleep(0.05)
+
+    st2 = client.get(f"/api/pdf/projects/{pid}/status").json()
+    assert st2["state"] == "completed"
+    assert st2["failed_pages"] == []
+    assert tts_calls == [2]
+
+
+def test_nul_byte_sanitization_before_db_persistence(v3_ctx, tmp_path):
+    import pymupdf
+    from app.core.database import sanitize_db_text, sanitize_db_value
+    from app.api.pdf import _upsert_page_meta_segment
+    from app.models.entities import PdfPage
+    from app.services import pdf_service
+
+    # 1. Recursive sanitizer strips \x00 from strings, lists, dicts
+    assert sanitize_db_text("abc\x00def\x00") == "abcdef"
+    cleaned = sanitize_db_value({"a": "x\x00y", "b": ["1\x002", {"k\x00": "v\x00"}]})
+    assert cleaned == {"a": "xy", "b": ["12", {"k": "v"}]}
+
+    # 2. PDF extraction strips \x00
+    doc = pymupdf.open()
+    p = doc.new_page()
+    p.insert_text((72, 72), "Hello\x00World PDF Text")
+    pdf_p = tmp_path / "nul_test.pdf"
+    doc.save(str(pdf_p))
+    extracted, _, _ = pdf_service.extract_page_text(pdf_p, 1)
+    assert "\x00" not in extracted
+
+    # 3. DB persistence strips \x00 on ScriptSegment & PdfPage
+    client, SessionMaker, _ = v3_ctx
+    with SessionMaker() as db:
+        seg = _upsert_page_meta_segment(
+            db,
+            "00000000-0000-0000-0000-000000000099",
+            1,
+            emotion_style='{"skip_reason":"bad\x00text"}',
+            voice_id="flux-sienna-en\x00",
+            last_prompt="err\x00msg",
+        )
+        pg = PdfPage(
+            project_id="00000000-0000-0000-0000-000000000099",
+            page_number=1,
+            raw_text=sanitize_db_text("raw\x00text"),
+            narration_script=sanitize_db_text("script\x00text"),
+            status="script_ready",
+        )
+        db.add(pg)
+        db.commit()
+        assert "\x00" not in (seg.emotion_style or "")
+        assert "\x00" not in (seg.voice_id or "")
+        assert "\x00" not in (seg.source_text or "")
+        assert "\x00" not in (pg.raw_text or "")
+        assert "\x00" not in (pg.narration_script or "")
+
+
+def test_aspect_framing_crisp_defaults_region_cap_and_perf_telemetry(v3_ctx, monkeypatch, capsys):
+    from app.core.config import Settings
+    from app.schemas.pdf import GenerateVideoRequest
+    from app.services import deepgram_service, gemini_service, video_service
+
+    # 1. Crisp + auto framing defaults and aspect-aware canvas dimensions (constrained vs local)
+    req_def = GenerateVideoRequest()
+    assert req_def.quality == "crisp"
+    assert req_def.framing == "auto"
+    assert video_service.get_quality_preset("crisp")["crf"] in ("18", "19")
+    assert video_service.get_quality_preset("master")["crf"] == "16"
+    assert video_service.resolve_canvas_dimensions(595.0, 842.0, "auto", local_mode=False) == (720, 1080)
+    assert video_service.resolve_canvas_dimensions(595.0, 842.0, "auto", local_mode=True) == (1080, 1620)
+    assert video_service.resolve_canvas_dimensions(1280.0, 720.0, "auto", local_mode=False) == (1280, 720)
+    assert video_service.resolve_canvas_dimensions(1280.0, 720.0, "auto", local_mode=True) == (1920, 1080)
+    assert video_service.resolve_canvas_dimensions(595.0, 842.0, "16:9", local_mode=False) == (1280, 720)
+
+    # 2. Regional concurrency cap <= 4
+    s_reg = Settings(DEEPGRAM_REGION="regional", DEEPGRAM_TTS_CONCURRENCY=5)
+    assert s_reg.effective_deepgram_tts_concurrency == 4
+    s_glob = Settings(DEEPGRAM_REGION="global", DEEPGRAM_TTS_CONCURRENCY=5)
+    assert s_glob.effective_deepgram_tts_concurrency == 5
+
+    # 3. [PDF_PERF] telemetry includes gemini_fallbacks and gemini_retries
+    client, _SessionMaker, _storage_dir = v3_ctx
+    _signup_and_add_keys(client, "perf_user", "perf@gmail.com")
+
+    r_up = client.post(
+        "/api/pdf/projects",
+        files={"file": ("perf.pdf", _make_sample_pdf_bytes(1), "application/pdf")},
+        data={"title": "Perf Telemetry"},
+    )
+    assert r_up.status_code == 200
+    pid = r_up.json()["id"]
+
+    async def fake_profile(**kwargs):
+        return {
+            "doc_type": "book",
+            "title_guess": "Perf Telemetry",
+            "language_hint": "en",
+            "reading_order": "ltr",
+            "narration_style_hint": "calm",
+            "skip_pages": [],
+        }
+
+    async def fake_prepare(api_key, raw_text, page_number=0, **kwargs):
+        return (
+            "Narration line.",
+            "clear",
+            "script_ready",
+            "gemini-fallback-model",
+            [{"model": "primary", "status": "fallback", "reason": "HTTP 429 quota"}],
+        )
+
+    async def fake_tts(api_key, script, page_number=0, **kwargs):
+        return _make_dummy_wav(0.2), 0.2, {"dg-breaks-applied": "0"}
+
+    async def fake_build_clip(
+        page_image_bytes: bytes,
+        wav_path: Path,
+        clip_out_path: Path,
+        work_dir: Path,
+        silent_seconds: float = 2.0,
+        subtitle_text: str = "",
+        quality: str = "crisp",
+        canvas_width: int = 1280,
+        canvas_height: int = 720,
+    ):
+        clip_out_path.parent.mkdir(parents=True, exist_ok=True)
+        clip_out_path.write_bytes(b"FAKE_MP4")
+        return 0.2
+
+    async def fake_concat(clip_paths: list[Path], final_mp4_path: Path, work_dir: Path) -> float:
+        final_mp4_path.parent.mkdir(parents=True, exist_ok=True)
+        final_mp4_path.write_text("OK", encoding="utf-8")
+        return 0.2
+
+    monkeypatch.setattr(gemini_service, "profile_document", fake_profile)
+    monkeypatch.setattr(gemini_service, "prepare_page_narration", fake_prepare)
+    monkeypatch.setattr(deepgram_service, "synthesize_deepgram_flux_detailed", fake_tts)
+    monkeypatch.setattr(video_service, "build_page_clip", fake_build_clip)
+    monkeypatch.setattr(video_service, "concat_page_clips", fake_concat)
+
+    r_gen = client.post(f"/api/pdf/projects/{pid}/generate", json={"include_subtitles": False})
+    assert r_gen.status_code == 202
+
+    import time
+
+    for _ in range(40):
+        st = client.get(f"/api/pdf/projects/{pid}/status").json()
+        if st["state"] != "running":
+            break
+        time.sleep(0.05)
+
+    captured = capsys.readouterr().out
+    assert "[PDF_PERF]" in captured
+    assert "gemini_fallbacks=1" in captured
+    assert "gemini_retries=1" in captured
+
+
+def test_clip_worker_failure_and_cancellation_no_unretrieved_exception(v3_ctx, monkeypatch):
+    from fastapi import HTTPException
+    from app.services import deepgram_service, gemini_service, video_service
+
+    client, _SessionMaker, _storage_dir = v3_ctx
+    _signup_and_add_keys(client, "clip_fail_user", "clipfail@gmail.com")
+
+    r_up = client.post(
+        "/api/pdf/projects",
+        files={"file": ("clip_fail.pdf", _make_sample_pdf_bytes(1), "application/pdf")},
+        data={"title": "Clip Fail Test"},
+    )
+    assert r_up.status_code == 200
+    pid = r_up.json()["id"]
+
+    async def fake_profile(**kwargs):
+        return {
+            "doc_type": "book",
+            "title_guess": "Clip Fail Test",
+            "language_hint": "en",
+            "reading_order": "ltr",
+            "narration_style_hint": "calm",
+            "skip_pages": [],
+        }
+
+    async def fake_prepare(api_key, raw_text, page_number=0, **kwargs):
+        return "Page 1 text.", "clear", "script_ready", "gemini-mock", []
+
+    async def fake_tts(api_key, script, page_number=0, **kwargs):
+        return _make_dummy_wav(0.2), 0.2, {"dg-breaks-applied": "0"}
+
+    async def fake_build_clip_fail(*args, **kwargs):
+        raise HTTPException(status_code=500, detail="FFmpeg clip build failed: Cannot open output")
+
+    monkeypatch.setattr(gemini_service, "profile_document", fake_profile)
+    monkeypatch.setattr(gemini_service, "prepare_page_narration", fake_prepare)
+    monkeypatch.setattr(deepgram_service, "synthesize_deepgram_flux_detailed", fake_tts)
+    monkeypatch.setattr(video_service, "build_page_clip", fake_build_clip_fail)
+
+    r_gen = client.post(f"/api/pdf/projects/{pid}/generate", json={"include_subtitles": False})
+    assert r_gen.status_code == 202
+
+    import time
+
+    for _ in range(40):
+        st = client.get(f"/api/pdf/projects/{pid}/status").json()
+        if st["state"] != "running":
+            break
+        time.sleep(0.05)
+
+    st = client.get(f"/api/pdf/projects/{pid}/status").json()
+    assert st["state"] == "failed"
+    assert st["video_ready"] is False
+    assert st["failed_pages"] == [1]
+
+    # Verify FFmpeg error extractor surfaces real errors without banner noise
+    banner_err = "ffmpeg version 6.0\n  built with gcc\n[libx264 @ 0x1] Error initializing output stream"
+    assert "Error initializing output stream" in video_service._extract_ffmpeg_error(banner_err)
+
+
+def test_local_ffmpeg_workers_and_script_clip_caches(v3_ctx, tmp_path):
+    from app.core.config import Settings
+    from app.services import storage_service
+
+    # 1. Local FFmpeg worker scaling (constrained=1, local=1..4)
+    s_const = Settings(DEMO_LOCAL_MODE=False, LOCAL_FFMPEG_WORKERS=3)
+    assert s_const.effective_ffmpeg_workers == 1
+    s_loc = Settings(DEMO_LOCAL_MODE=True, LOCAL_FFMPEG_WORKERS=3)
+    assert s_loc.effective_ffmpeg_workers == 3
+
+    # 2. Persistent script & clip caches
+    _client, _SessionMaker, _storage_dir = v3_ctx
+    uid = "00000000-0000-0000-0000-000000000011"
+    pid = "00000000-0000-0000-0000-000000000012"
+
+    f = tmp_path / "sample.bin"
+    f.write_bytes(b"hello-cache")
+    h = storage_service.compute_file_sha256(f)
+    assert len(h) == 64
+
+    storage_service.save_cached_script_by_hash(
+        uid,
+        pid,
+        1,
+        h,
+        {"script": "Cached script.", "status": "script_ready", "model_used": "m1", "skipped": False, "skip_reason": None},
+    )
+    hit_s = storage_service.get_cached_script_by_hash(uid, pid, 1, h)
+    assert hit_s is not None and hit_s["script"] == "Cached script."
+    assert storage_service.get_cached_script_by_hash(uid, pid, 1, "differenthash") is None
+
+    clip_src = tmp_path / "clip.mp4"
+    clip_src.write_bytes(b"MP4DATA" * 60)
+    storage_service.save_cached_clip_by_hash(uid, pid, 1, h, clip_src)
+    hit_c = storage_service.get_cached_clip_by_hash(uid, pid, 1, h)
+    assert hit_c is not None and hit_c.is_file()
+    assert storage_service.get_cached_clip_by_hash(uid, pid, 1, "differenthash") is None
+
+
+def test_opt_in_local_sqlite_fallback_on_operational_error(monkeypatch, tmp_path):
+    from sqlalchemy.exc import OperationalError
+    from app.core import config, database
+
+    class _FakeDialect:
+        name = "postgresql"
+
+    class _FakePgEngine:
+        dialect = _FakeDialect()
+
+    orig_engine = database.engine
+    orig_session_bind = database.SessionLocal.kw.get("bind")
+    fallback_sqlite = tmp_path / "fallback_demo.db"
+
+    def _boom(_eng):
+        raise OperationalError("SELECT 1", {}, Exception("getaddrinfo failed"))
+
+    monkeypatch.setattr(database, "ensure_schema_columns", _boom)
+    monkeypatch.setattr(config.settings, "DEMO_LOCAL_MODE", False)
+    monkeypatch.setattr(config.settings, "LOCAL_DB_FALLBACK", False)
+
+    # 1. Default (opt-in off) must re-raise OperationalError
+    with pytest.raises(OperationalError):
+        database.init_db_with_fallback(_FakePgEngine())
+
+    # 2. Opt-in enabled (DEMO_LOCAL_MODE=1 & LOCAL_DB_FALLBACK=1) falls back cleanly to SQLite
+    real_ensure = database.ensure_schema_columns
+
+    def _ensure_sqlite_only(eng):
+        if getattr(getattr(eng, "dialect", None), "name", "") == "postgresql":
+            raise OperationalError("SELECT 1", {}, Exception("getaddrinfo failed"))
+        from app.models.entities import Base
+
+        Base.metadata.create_all(bind=eng)
+        return []
+
+    monkeypatch.setattr(database, "ensure_schema_columns", _ensure_sqlite_only)
+    monkeypatch.setattr(config.settings, "DEMO_LOCAL_MODE", True)
+    monkeypatch.setattr(config.settings, "LOCAL_DB_FALLBACK", True)
+    monkeypatch.setattr(config.settings, "LOCAL_SQLITE_PATH", str(fallback_sqlite))
+
+    try:
+        new_eng, used_fallback = database.init_db_with_fallback(_FakePgEngine())
+        assert used_fallback is True
+        assert new_eng.dialect.name == "sqlite"
+        assert fallback_sqlite.exists()
+    finally:
+        database.engine = orig_engine
+        if orig_session_bind is not None:
+            database.SessionLocal.configure(bind=orig_session_bind)
+        monkeypatch.setattr(database, "ensure_schema_columns", real_ensure)
+
+
+def test_audio_tools_tts_stt_and_sqlite_wal_mode(v3_ctx, tmp_path, monkeypatch):
+    from sqlalchemy import text
+    from app.core import config, database
+    from app.services import deepgram_service
+
+    client, _SessionMaker, _storage_dir = v3_ctx
+    _signup_and_add_keys(client, "audio_tools_user", "audiotools@gmail.com")
+
+    # 1. USE_LOCAL_SQLITE=1 forces sqlite:/// directly and enables WAL mode
+    sqlite_file = tmp_path / "wal_check.db"
+    monkeypatch.setattr(config.settings, "USE_LOCAL_SQLITE", True)
+    monkeypatch.setattr(config.settings, "LOCAL_SQLITE_PATH", str(sqlite_file))
+    assert config.settings.effective_database_url.startswith("sqlite:///")
+
+    wal_eng = database.create_db_engine(config.settings.effective_database_url)
+    with wal_eng.connect() as conn:
+        mode = conn.execute(text("PRAGMA journal_mode")).scalar()
+        assert str(mode).lower() == "wal"
+    wal_eng.dispose()
+
+    # 2. POST /api/audio/tts returns audio/wav and audio/mpeg
+    dummy_wav = _make_dummy_wav(0.4)
+
+    async def fake_dg_tts(api_key, script, voice_id="aura-2-thalia-en", **kwargs):
+        return dummy_wav, 0.4, {}
+
+    tts_calls = []
+
+    async def fake_dg_tts(api_key, script, voice_id="aura-2-thalia-en", **kwargs):
+        tts_calls.append((voice_id, kwargs.get("expressivity"), kwargs.get("allow_raw_flux")))
+        return dummy_wav, 0.4, {}
+
+    monkeypatch.setattr(deepgram_service, "synthesize_deepgram_flux_detailed", fake_dg_tts)
+    r_wav = client.post(
+        "/api/audio/tts",
+        json={"text": "Hello Aura 2.", "voice_id": "aura-2-thalia-en", "engine": "aura-2", "speed": 1.0, "format": "wav"},
+    )
+    assert r_wav.status_code == 200
+    assert r_wav.headers["content-type"].startswith("audio/wav")
+
+    r_flux = client.post(
+        "/api/audio/tts",
+        json={"text": "Hello Flux.", "voice_id": "flux-sienna-en", "engine": "flux", "expressivity": 2, "speed": 1.0, "format": "wav"},
+    )
+    assert r_flux.status_code == 200
+    assert tts_calls[-1] == ("flux-sienna-en", 2, True)
+
+    # 3. Reject empty Colab URL/token on PUT /api/integrations and verify explicit User-Agent headers
+    r_empty_url = client.put("/api/integrations", json={"indextts_url": "   "})
+    assert r_empty_url.status_code == 400
+    r_empty_tok = client.put("/api/integrations", json={"indextts_token": "   "})
+    assert r_empty_tok.status_code == 400
+
+    import json as _json
+    from pathlib import Path as _P
+    nb_txt = (_P(__file__).resolve().parents[2] / "colab-worker" / "index_tts2_worker.ipynb").read_text(encoding="utf-8")
+    nb_obj = _json.loads(nb_txt)
+    cell2 = "".join(nb_obj["cells"][3]["source"])
+    assert "ai-dub-colab-worker/1.0" in cell2 and "--protocol" in cell2
+    cw_src = (_P(__file__).resolve().parents[1] / "app" / "services" / "colab_worker_service.py").read_text(encoding="utf-8")
+    assert "ai-dub-backend/1.0" in cw_src
+
+    # 3. POST /api/audio/stt returns transcript + srt + vtt + txt
+    async def fake_nova3(api_key, audio_bytes, **kwargs):
+        return {
+            "transcript": "Hello world.",
+            "utterances": [{"speaker": 0, "start": 0.0, "end": 1.0, "text": "Hello world.", "language": "en"}],
+            "srt": "1\n00:00:00,000 --> 00:00:01,000\n[Speaker 0] Hello world.\n",
+            "vtt": "WEBVTT\n\n00:00:00.000 --> 00:00:01.000\n[Speaker 0] Hello world.\n",
+            "txt": "[00:00] Speaker 0: Hello world.",
+        }
+
+    monkeypatch.setattr(deepgram_service, "transcribe_nova3", fake_nova3)
+    r_stt = client.post(
+        "/api/audio/stt",
+        files={"file": ("sample.wav", dummy_wav, "audio/wav")},
+        data={"diarize": "true", "language": "multi"},
+    )
+    assert r_stt.status_code == 200, r_stt.text
+    body = r_stt.json()
+    assert body["transcript"] == "Hello world."
+    assert "WEBVTT" in body["vtt"]
+    assert "Hello world." in body["srt"]
+

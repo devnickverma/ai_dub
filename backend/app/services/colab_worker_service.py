@@ -44,7 +44,7 @@ async def check_worker_health(worker_url: str, worker_token: str) -> dict[str, A
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.get(
                 f"{safe_url.rstrip('/')}/health",
-                headers={"Authorization": f"Bearer {token}"},
+                headers={"Authorization": f"Bearer {token}", "User-Agent": "ai-dub-backend/1.0"},
             )
     except httpx.TimeoutException as exc:
         raise HTTPException(status_code=504, detail="Colab worker timed out after 5s.") from exc
@@ -118,7 +118,7 @@ async def synthesize_indextts(
             async with httpx.AsyncClient(timeout=90.0) as client:
                 resp = await client.post(
                     f"{safe_url.rstrip('/')}/synthesize",
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers={"Authorization": f"Bearer {token}", "User-Agent": "ai-dub-backend/1.0"},
                     data=form_data,
                     files=files,
                 )

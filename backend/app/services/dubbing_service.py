@@ -18,18 +18,18 @@ from app.services import gemini_service, video_service
 DEEPGRAM_LISTEN_URL = "https://api.deepgram.com/v1/listen"
 
 CLOUD_SPEAKER_VOICES: list[str] = [
-    "flux-cliff-en",
-    "flux-elise-en",
-    "flux-naveen-en",
-    "flux-kelsey-en",
-    "flux-wade-en",
+    "aura-2-thalia-en",
+    "aura-2-apollo-en",
+    "aura-2-andromeda-en",
+    "aura-2-orion-en",
+    "aura-2-asteria-en",
 ]
 
 # Pitch-tier voice buckets (Hz)
-DEEP_MALE_VOICES = ["flux-cliff-en", "flux-conor-en"]          # median_f0 < 120 Hz
-MID_MALE_VOICES = ["flux-wade-en", "flux-naveen-en", "flux-tanner-en"]  # 120 <= f0 < 165 Hz
-WARM_FEMALE_VOICES = ["flux-elise-en", "flux-meena-en", "flux-sharon-en"]  # 165 <= f0 < 215 Hz
-BRIGHT_FEMALE_VOICES = ["flux-kelsey-en", "flux-priya-en"]     # f0 >= 215 Hz
+DEEP_MALE_VOICES = ["aura-2-zeus-en", "aura-2-odysseus-en"]                     # median_f0 < 120 Hz
+MID_MALE_VOICES = ["aura-2-apollo-en", "aura-2-orion-en", "aura-2-arcas-en", "aura-2-aries-en"]  # 120 <= f0 < 165 Hz
+WARM_FEMALE_VOICES = ["aura-2-thalia-en", "aura-2-helena-en", "aura-2-hera-en"]   # 165 <= f0 < 215 Hz
+BRIGHT_FEMALE_VOICES = ["aura-2-andromeda-en", "aura-2-athena-en", "aura-2-asteria-en"]  # f0 >= 215 Hz
 
 LANG_NAMES: dict[str, str] = {
     "EN": "English",
@@ -778,7 +778,13 @@ def assign_voices_from_profiles(profiles: dict[str, dict[str, Any]]) -> dict[str
         bucket_key, voice_pool = _bucket_for_gender_age_and_f0(gender, age_group, f0)
         idx = bucket_usage.get(bucket_key, 0)
         bucket_usage[bucket_key] = idx + 1
-        prof["voice_id"] = voice_pool[idx % len(voice_pool)]
+        chosen = voice_pool[idx % len(voice_pool)]
+        # Guard against ever assigning a male voice to a female speaker or vice versa
+        if gender == "female" and chosen not in (*WARM_FEMALE_VOICES, *BRIGHT_FEMALE_VOICES):
+            chosen = WARM_FEMALE_VOICES[idx % len(WARM_FEMALE_VOICES)]
+        elif gender == "male" and chosen not in (*DEEP_MALE_VOICES, *MID_MALE_VOICES):
+            chosen = MID_MALE_VOICES[idx % len(MID_MALE_VOICES)]
+        prof["voice_id"] = chosen
     return profiles
 
 
@@ -810,7 +816,7 @@ def estimate_speaker_f0_and_assign_voices(
             init_gender = "female"
         profiles[spk_label] = {
             "speaker_label": spk_label,
-            "voice_id": "flux-cliff-en",
+            "voice_id": "flux-jordan-en",
             "median_f0_hz": f0,
             "acoustic_lean": lean,
             "inferred_gender": init_gender,
@@ -1242,6 +1248,19 @@ def _trim_tts_silence_42db(samples: np.ndarray, sr: int, pad_ms: int = 15) -> np
     return trimmed if trimmed.size >= int(sr * 0.05) else samples
 
 
+def build_ducking_mix_filter(dur_str: str, fade_out_filter: str = "", bg_base_volume: float = 0.35) -> str:
+    """Build automatic sidechain-ducked broadcast mix filtergraph (no manual bg mix needed)."""
+    return (
+        f"[2:a]aresample=24000,aformat=channel_layouts=stereo,volume={bg_base_volume:.2f},"
+        f"apad=whole_dur={dur_str},atrim=0:{dur_str}[bg_pre];"
+        f"[1:a]aresample=24000,aformat=channel_layouts=stereo,loudnorm=I=-14:TP=-1.5:LRA=11,"
+        f"apad=whole_dur={dur_str},atrim=0:{dur_str},asplit[fg][fg_sc];"
+        "[bg_pre][fg_sc]sidechaincompress=threshold=0.03:ratio=8:attack=20:release=400[bg_ducked];"
+        "[bg_ducked][fg]amix=inputs=2:duration=first:normalize=0,"
+        f"alimiter=limit=0.95,apad=whole_dur={dur_str},atrim=0:{dur_str}{fade_out_filter}[aout]"
+    )
+
+
 def fit_segment_audio_to_slot(
     seg_wav: Path,
     fitted_wav: Path,
@@ -1250,8 +1269,8 @@ def fit_segment_audio_to_slot(
     clip_ref_db: Optional[float] = None,
 ) -> tuple[float, float, float, float, bool]:
     """
-    Trim TTS silence (-42 dBFS, 15 ms pad), normalize to 24 kHz mono, match original segment dB + distance EQ,
-    and apply gentle rubberband/atempo (0.90-1.20) if longer than slot.
+    Trim TTS lead/trail silence (-40dB + 10ms fade-in/out), normalize to 24 kHz mono,
+    match original segment dB + distance EQ, and fit overrun via smooth atempo (<= 1.30x).
     Returns (fitted_dur_sec, applied_tempo, dub_rms_db_after, gain_db, distance_eq).
     """
     ffmpeg_bin = _get_ffmpeg_bin()
@@ -1269,7 +1288,13 @@ def fit_segment_audio_to_slot(
     actual_dur = video_service.probe_media_duration(trimmed_tmp) or (len(trimmed) / float(sr)) or 1.0
     dub_rms_db, dub_peak_db = _measure_active_rms_and_peak_db(trimmed, sr)
 
-    base_filters: list[str] = []
+    base_filters: list[str] = [
+        "silenceremove=start_periods=1:start_silence=0.05:start_threshold=-40dB",
+        "areverse",
+        "silenceremove=start_periods=1:start_silence=0.05:start_threshold=-40dB",
+        "areverse",
+        "afade=t=in:st=0:d=0.010",
+    ]
     distance_eq = False
     gain_db = 0.0
 
@@ -1290,7 +1315,7 @@ def fit_segment_audio_to_slot(
     stretch_filter_at = None
     if slot_sec > 0.35 and actual_dur > slot_sec * 1.03:
         ratio = actual_dur / slot_sec
-        applied_tempo = round(max(0.90, min(1.20, ratio)), 3)
+        applied_tempo = round(max(0.90, min(1.30, ratio)), 3)
         stretch_filter_rb = f"rubberband=tempo={applied_tempo:.3f}"
         stretch_filter_at = f"atempo={applied_tempo:.3f}"
 
@@ -1398,9 +1423,9 @@ def build_final_dubbed_video(
         start_sec = float(item["start_sec"])
         end_sec = float(item["end_sec"])
         next_start = float(segment_items[idx + 1]["start_sec"]) if idx + 1 < len(segment_items) else end_sec + 1.5
-        max_slot = max(0.4, min(end_sec - start_sec + 0.35, max(end_sec - start_sec, next_start - start_sec - 0.05)))
+        max_slot = max(0.35, min((end_sec - start_sec) + 0.25, max(end_sec - start_sec, next_start - start_sec - 0.06)))
         fitted_path = work_dir / f"fitted_{idx:04d}.wav"
-        _, applied_tempo, dub_after, gain_db, dist_eq = fit_segment_audio_to_slot(
+        fitted_dur, applied_tempo, dub_after, gain_db, dist_eq = fit_segment_audio_to_slot(
             raw_wav,
             fitted_path,
             max_slot,
@@ -1411,7 +1436,25 @@ def build_final_dubbed_video(
         item["dub_rms_db_after"] = dub_after
         item["gain_db"] = gain_db
         item["distance_eq"] = dist_eq
+        item["fitted_start_sec"] = start_sec
+        item["fitted_end_sec"] = start_sec + float(fitted_dur or max_slot)
         fitted_items.append((start_sec, fitted_path))
+
+    if subtitle_ass_path is not None and any(it.get("text") for it in segment_items):
+        from app.services import subtitle_service
+
+        fitted_sub_items = [
+            {
+                "start_sec": float(it.get("fitted_start_sec", it["start_sec"])),
+                "end_sec": float(it.get("fitted_end_sec", it["end_sec"])),
+                "text": str(it.get("text") or ""),
+            }
+            for it in segment_items
+            if it.get("text")
+        ]
+        cues = subtitle_service.build_proportional_cues(fitted_sub_items, max_chars_per_line=40)
+        if cues:
+            subtitle_service.write_ass_file(cues, subtitle_ass_path)
 
     if not fitted_items:
         raise HTTPException(status_code=400, detail="No valid dubbed audio files found.")
@@ -1463,7 +1506,7 @@ def build_final_dubbed_video(
     else:
         video_codec_args = ["-c:v", "copy"]
 
-    if no_vocals_wav is not None and no_vocals_wav.is_file() and bg > 0.0:
+    if no_vocals_wav is not None and no_vocals_wav.is_file():
         mux_cmd = [
             ffmpeg_bin,
             "-y",
@@ -1474,14 +1517,7 @@ def build_final_dubbed_video(
             "-i",
             str(no_vocals_wav),
             "-filter_complex",
-            (
-                f"[2:a]aresample=24000,aformat=channel_layouts=stereo,apad=whole_dur={dur_str},atrim=0:{dur_str}[bg_pre];"
-                f"[1:a]aresample=24000,aformat=channel_layouts=stereo,loudnorm=I=-14:TP=-1.5:LRA=11,"
-                f"apad=whole_dur={dur_str},atrim=0:{dur_str},asplit[fg][fg_sc];"
-                "[bg_pre][fg_sc]sidechaincompress=threshold=0.01:ratio=5:attack=40:release=250[bg_ducked];"
-                "[bg_ducked][fg]amix=inputs=2:duration=longest:normalize=0,"
-                f"alimiter=limit=0.95,apad=whole_dur={dur_str},atrim=0:{dur_str}{fade_out_filter}[aout]"
-            ),
+            build_ducking_mix_filter(dur_str, fade_out_filter, bg_base_volume=0.35),
             "-map",
             "0:v:0",
             "-map",

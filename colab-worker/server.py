@@ -78,6 +78,73 @@ def _verify_token(authorization: Optional[str] = Header(default=None)) -> None:
         raise HTTPException(status_code=403, detail="Invalid worker token.")
 
 
+def build_indextts_init_kwargs(
+    cls_or_fn: Any,
+    cfg_path: str,
+    ckpt_dir: str,
+    use_fp16: bool,
+    use_bf16: bool,
+    use_cuda_kernel: bool,
+) -> dict[str, Any]:
+    """Filter IndexTTS2.__init__ kwargs dynamically against its actual Python signature."""
+    import inspect
+
+    sig = inspect.signature(cls_or_fn).parameters
+    init_kwargs: dict[str, Any] = {}
+    if "cfg_path" in sig:
+        init_kwargs["cfg_path"] = cfg_path
+    elif "config_path" in sig:
+        init_kwargs["config_path"] = cfg_path
+    if "model_dir" in sig:
+        init_kwargs["model_dir"] = ckpt_dir
+
+    if "use_fp16" in sig:
+        init_kwargs["use_fp16"] = use_fp16
+    elif "is_fp16" in sig:
+        init_kwargs["is_fp16"] = use_fp16
+
+    optional = {
+        "use_bf16": use_bf16,
+        "use_cuda_kernel": use_cuda_kernel,
+        "use_qwen_emo": False,
+        "use_deepspeed": False,
+        "low_mem": False,
+    }
+    for k, v in optional.items():
+        if k in sig:
+            init_kwargs[k] = v
+    return init_kwargs
+
+
+def build_indextts_infer_kwargs(
+    infer_fn: Any,
+    ref_path: Path,
+    text: str,
+    out_path: Path,
+    lang_code: str,
+    emo_alpha: float,
+    duration_factor: float,
+    parsed_vector: Optional[list[float]] = None,
+) -> dict[str, Any]:
+    """Filter engine.infer kwargs dynamically against its actual Python signature."""
+    import inspect
+
+    infer_sig = inspect.signature(infer_fn).parameters
+    candidates: dict[str, Any] = {
+        "spk_audio_prompt": str(ref_path),
+        "text": text,
+        "output_path": str(out_path),
+        "emo_alpha": emo_alpha,
+        "verbose": False,
+        "lang": lang_code,
+        "duration_factor": duration_factor,
+        "use_emo_text": False,
+    }
+    if parsed_vector is not None:
+        candidates["emo_vector"] = parsed_vector
+    return {k: v for k, v in candidates.items() if k in infer_sig}
+
+
 def _ensure_tts_loaded():
     global _TTS_ENGINE, _TTS_LOADING, _LOAD_ERROR, _ENGINE_NAME, _GPU_NAME, _VRAM_GB
     if _TTS_ENGINE is not None:
@@ -122,20 +189,14 @@ def _ensure_tts_loaded():
 
                 _ENGINE_NAME = "indextts-2"
 
-            init_kwargs = {
-                "cfg_path": cfg_path,
-                "model_dir": ckpt_dir,
-                "use_fp16": use_fp16,
-                "use_cuda_kernel": torch.cuda.is_available(),
-            }
-            import inspect
-
-            sig = inspect.signature(IndexTTS2.__init__).parameters
-            if "use_bf16" in sig:
-                init_kwargs["use_bf16"] = use_bf16
-            if "use_qwen_emo" in sig:
-                init_kwargs["use_qwen_emo"] = False
-
+            init_kwargs = build_indextts_init_kwargs(
+                IndexTTS2.__init__,
+                cfg_path=cfg_path,
+                ckpt_dir=ckpt_dir,
+                use_fp16=use_fp16,
+                use_bf16=use_bf16,
+                use_cuda_kernel=torch.cuda.is_available(),
+            )
             _TTS_ENGINE = IndexTTS2(**init_kwargs)
             return _TTS_ENGINE
         except Exception as exc:
@@ -235,22 +296,16 @@ def _run_tts_infer(
     import torch
 
     _cache_speaker_ref_key(ref_path)
-    infer_sig = inspect.signature(engine.infer).parameters
-    infer_kwargs = {
-        "spk_audio_prompt": str(ref_path),
-        "text": text,
-        "output_path": str(out_path),
-        "emo_alpha": emo_alpha,
-        "verbose": False,
-    }
-    if "lang" in infer_sig:
-        infer_kwargs["lang"] = lang_code
-    if "emo_vector" in infer_sig and parsed_vector is not None:
-        infer_kwargs["emo_vector"] = parsed_vector
-    if "duration_factor" in infer_sig:
-        infer_kwargs["duration_factor"] = duration_factor
-    if "use_emo_text" in infer_sig:
-        infer_kwargs["use_emo_text"] = False
+    infer_kwargs = build_indextts_infer_kwargs(
+        engine.infer,
+        ref_path=ref_path,
+        text=text,
+        out_path=out_path,
+        lang_code=lang_code,
+        emo_alpha=emo_alpha,
+        duration_factor=duration_factor,
+        parsed_vector=parsed_vector,
+    )
 
     with torch.inference_mode():
         engine.infer(**infer_kwargs)

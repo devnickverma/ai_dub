@@ -6,15 +6,17 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 
-from app.api import auth, health, integrations, pdf, projects, usage, video, voices
+from app.api import audio, auth, health, integrations, pdf, projects, usage, video, voices
 from app.core.config import settings
-from app.core.database import engine, ensure_schema_columns
+from app.core.database import init_db_with_fallback
+from app.services import storage_service
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
     if os.environ.get("SKIP_STARTUP_SCHEMA_SYNC") != "1":
-        ensure_schema_columns(engine)
+        init_db_with_fallback()
+    storage_service.cleanup_stale_temp_dirs()
     yield
 
 
@@ -40,5 +42,6 @@ app.include_router(integrations.worker_router)
 app.include_router(pdf.router)
 app.include_router(projects.router)
 app.include_router(video.router)
+app.include_router(audio.router)
 app.include_router(voices.router)
 app.include_router(usage.router)
