@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -125,11 +126,14 @@ def build_indextts_infer_kwargs(
     emo_alpha: float,
     duration_factor: float,
     parsed_vector: Optional[list[float]] = None,
+    emo_audio_path: Optional[Path] = None,
+    emo_text: Optional[str] = None,
 ) -> dict[str, Any]:
     """Filter engine.infer kwargs dynamically against its actual Python signature."""
     import inspect
 
     infer_sig = inspect.signature(infer_fn).parameters
+    clean_emo_text = (emo_text or "").strip()
     candidates: dict[str, Any] = {
         "spk_audio_prompt": str(ref_path),
         "text": text,
@@ -138,8 +142,12 @@ def build_indextts_infer_kwargs(
         "verbose": False,
         "lang": lang_code,
         "duration_factor": duration_factor,
-        "use_emo_text": False,
+        "use_emo_text": bool(clean_emo_text and "emo_text" in infer_sig and emo_audio_path is None),
     }
+    if emo_audio_path is not None and emo_audio_path.is_file() and "emo_audio_prompt" in infer_sig:
+        candidates["emo_audio_prompt"] = str(emo_audio_path)
+    if clean_emo_text and "emo_text" in infer_sig:
+        candidates["emo_text"] = clean_emo_text
     if parsed_vector is not None:
         candidates["emo_vector"] = parsed_vector
     return {k: v for k, v in candidates.items() if k in infer_sig}
@@ -291,8 +299,9 @@ def _run_tts_infer(
     emo_alpha: float,
     duration_factor: float,
     parsed_vector: Optional[list[float]] = None,
-) -> None:
-    import inspect
+    emo_audio_path: Optional[Path] = None,
+    emo_text: Optional[str] = None,
+) -> bool:
     import torch
 
     _cache_speaker_ref_key(ref_path)
@@ -305,22 +314,138 @@ def _run_tts_infer(
         emo_alpha=emo_alpha,
         duration_factor=duration_factor,
         parsed_vector=parsed_vector,
+        emo_audio_path=emo_audio_path,
+        emo_text=emo_text,
     )
+    emo_applied = bool("emo_audio_prompt" in infer_kwargs or "emo_text" in infer_kwargs or "emo_vector" in infer_kwargs)
 
     with torch.inference_mode():
         engine.infer(**infer_kwargs)
     if not out_path.is_file():
         raise RuntimeError("GPU TTS failed to produce output WAV.")
+    return emo_applied
+
+
+def _select_distinct_fallback_ref(speaker_gender: str, speaker_index: int, default_ref: Path) -> Path:
+    """Pick a distinct fallback example WAV per (gender, speaker_index) instead of collapsing all speakers to voice_01."""
+    examples_dir = default_ref.parent
+    candidates = sorted(p for p in examples_dir.glob("voice_*.wav") if p.is_file() and p.stat().st_size > 4000)
+    if not candidates:
+        return default_ref
+    g = (speaker_gender or "").strip().lower()
+    offset = 1 if g == "female" else 0
+    idx = (max(0, int(speaker_index)) * 2 + offset) % len(candidates)
+    return candidates[idx]
+
+
+def _cast_manifest_path() -> Path:
+    return REF_CACHE_DIR / "cast_manifest.json"
+
+
+def _update_cast_manifest(
+    ref_hash: str,
+    byte_len: int,
+    speaker_index: Optional[int] = None,
+    speaker_gender: Optional[str] = None,
+) -> None:
+    if not ref_hash:
+        return
+    REF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    mpath = _cast_manifest_path()
+    try:
+        manifest = json.loads(mpath.read_text(encoding="utf-8")) if mpath.is_file() else {}
+    except Exception:
+        manifest = {}
+    entry = manifest.get(ref_hash, {})
+    entry["ref_hash"] = ref_hash
+    entry["bytes"] = int(byte_len)
+    entry["updated_at"] = round(time.time(), 3)
+    if speaker_index is not None:
+        entry["speaker_index"] = int(speaker_index)
+    if speaker_gender:
+        entry["speaker_gender"] = str(speaker_gender).strip().lower()
+    manifest[ref_hash] = entry
+    mpath.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+
+
+def _measure_wav_telemetry(wav_bytes: bytes) -> tuple[float, float]:
+    """Return (duration_sec, rms_db) for 16-bit PCM WAV bytes."""
+    import io
+    import math
+    import struct
+    import wave
+
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            sr = wf.getframerate() or 24000
+            nch = wf.getnchannels() or 1
+            nframes = wf.getnframes()
+            raw = wf.readframes(nframes)
+        if not raw or nframes <= 0:
+            return 0.0, -100.0
+        dur = round(float(nframes) / float(sr), 3)
+        step = 2 * nch
+        total_sq = 0.0
+        cnt = 0
+        for i in range(0, len(raw) - step + 1, step):
+            val = struct.unpack_from("<h", raw, i)[0] / 32768.0
+            total_sq += val * val
+            cnt += 1
+        rms = math.sqrt(total_sq / max(1, cnt))
+        rms_db = round(20.0 * math.log10(max(rms, 1e-6)), 2)
+        return dur, rms_db
+    except Exception:
+        return 0.0, -100.0
+
+
+@app.get("/refs/manifest", dependencies=[Depends(_verify_token)])
+def get_cast_manifest() -> dict[str, Any]:
+    mpath = _cast_manifest_path()
+    if not mpath.is_file():
+        return {"entries": {}}
+    try:
+        return {"entries": json.loads(mpath.read_text(encoding="utf-8"))}
+    except Exception:
+        return {"entries": {}}
+
+
+@app.post("/refs/upload", dependencies=[Depends(_verify_token)])
+async def upload_reference_wav(speaker_wav: UploadFile = File(...)) -> dict[str, Any]:
+    """Cache a speaker reference WAV on Colab by SHA-256 hash so lines do not re-upload audio."""
+    ref_bytes = await speaker_wav.read()
+    if not ref_bytes:
+        raise HTTPException(status_code=400, detail="Uploaded speaker_wav is empty.")
+    REF_CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    ref_hash = hashlib.sha256(ref_bytes).hexdigest()[:16]
+    ref_path = REF_CACHE_DIR / f"ref_{ref_hash}_24k.wav"
+    if not ref_path.is_file():
+        with tempfile.TemporaryDirectory() as tmpdir:
+            raw_ref = Path(tmpdir) / "raw_ref.wav"
+            raw_ref.write_bytes(ref_bytes)
+            conv = subprocess.run(
+                ["ffmpeg", "-y", "-i", str(raw_ref), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(ref_path)],
+                capture_output=True,
+            )
+            if conv.returncode != 0 or not ref_path.is_file() or ref_path.stat().st_size < 4000:
+                ref_path.unlink(missing_ok=True)
+                raise HTTPException(status_code=400, detail="Failed to normalize reference WAV.")
+    _update_cast_manifest(ref_hash, ref_path.stat().st_size)
+    return {"ref_hash": ref_hash, "cached": True, "bytes": ref_path.stat().st_size}
 
 
 @app.post("/synthesize", dependencies=[Depends(_verify_token)])
 async def synthesize(
     text: str = Form(...),
     lang: str = Form("EN"),
-    emo_alpha: float = Form(0.6),
+    emo_alpha: float = Form(0.55),
     emo_vector: Optional[str] = Form(default=None),
+    emo_text: Optional[str] = Form(default=None),
     duration_factor: float = Form(1.0),
+    speaker_ref_hash: Optional[str] = Form(default=None),
+    speaker_gender: Optional[str] = Form(default=None),
+    speaker_index: int = Form(0),
     speaker_wav: Optional[UploadFile] = File(default=None),
+    emo_audio: Optional[UploadFile] = File(default=None),
 ) -> Response:
     clean_text = (text or "").strip()
     if not clean_text:
@@ -356,7 +481,11 @@ async def synthesize(
     with tempfile.TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)
         default_ref = Path(os.environ.get("INDEXTTS_DEFAULT_REF", "/content/index-tts/examples/voice_01.wav"))
-        if speaker_wav is not None:
+        clean_ref_hash = (speaker_ref_hash or "").strip()
+        cached_by_hash = REF_CACHE_DIR / f"ref_{clean_ref_hash}_24k.wav" if clean_ref_hash else None
+        if cached_by_hash is not None and cached_by_hash.is_file() and cached_by_hash.stat().st_size >= 4000:
+            ref_path = cached_by_hash
+        elif speaker_wav is not None:
             ref_bytes = await speaker_wav.read()
             if not ref_bytes:
                 raise HTTPException(status_code=400, detail="Uploaded speaker_wav is empty.")
@@ -372,15 +501,42 @@ async def synthesize(
                 )
                 if conv.returncode != 0 or not ref_path.is_file() or ref_path.stat().st_size < 4000:
                     ref_path.unlink(missing_ok=True)
-                    ref_path = default_ref
+                    ref_path = _select_distinct_fallback_ref(speaker_gender or "", speaker_index, default_ref)
         else:
-            if not default_ref.is_file():
+            ref_path = _select_distinct_fallback_ref(speaker_gender or "", speaker_index, default_ref)
+            if not ref_path.is_file():
                 raise HTTPException(status_code=500, detail="Default reference audio not found.")
-            ref_path = default_ref
+
+        emo_audio_path: Optional[Path] = None
+        if emo_audio is not None:
+            emo_bytes = await emo_audio.read()
+            if emo_bytes and len(emo_bytes) > 1000:
+                raw_emo = tmp / "raw_emo.wav"
+                norm_emo = tmp / "norm_emo_24k.wav"
+                raw_emo.write_bytes(emo_bytes)
+                conv_emo = subprocess.run(
+                    ["ffmpeg", "-y", "-i", str(raw_emo), "-ac", "1", "-ar", "24000", "-c:a", "pcm_s16le", str(norm_emo)],
+                    capture_output=True,
+                )
+                if conv_emo.returncode == 0 and norm_emo.is_file() and norm_emo.stat().st_size > 1000:
+                    emo_audio_path = norm_emo
+
+        print(f"[SYNTH] speaker_idx={speaker_index} gender={speaker_gender or 'unknown'} ref={ref_path.name} emo={emo_audio_path is not None}", flush=True)
 
         out_path = tmp / "out.wav"
         try:
-            _run_tts_infer(engine, ref_path, clean_text, out_path, lang_code, clamped_alpha, clamped_dur, parsed_vector)
+            emo_applied = _run_tts_infer(
+                engine,
+                ref_path,
+                clean_text,
+                out_path,
+                lang_code,
+                clamped_alpha,
+                clamped_dur,
+                parsed_vector,
+                emo_audio_path=emo_audio_path,
+                emo_text=emo_text,
+            )
             wav_bytes = out_path.read_bytes()
         except HTTPException:
             raise
@@ -393,7 +549,19 @@ async def synthesize(
                 detail=f"Colab worker synthesis error ({type(exc).__name__}): {exc}",
             ) from exc
 
-    return Response(content=wav_bytes, media_type="audio/wav")
+    used_ref_hash = (speaker_ref_hash or "").strip() or ref_path.stem
+    _update_cast_manifest(used_ref_hash, ref_path.stat().st_size if ref_path.is_file() else 0, speaker_index, speaker_gender)
+    dur_sec, rms_db = _measure_wav_telemetry(wav_bytes)
+    return Response(
+        content=wav_bytes,
+        media_type="audio/wav",
+        headers={
+            "X-Dub-Duration-Sec": str(dur_sec),
+            "X-Dub-Rms-Db": str(rms_db),
+            "X-Dub-Ref-Hash": used_ref_hash,
+            "X-Dub-Emo-Applied": "true" if emo_applied else "false",
+        },
+    )
 
 
 def _cleanup_job_dir(job_id: str, job_dir: Path) -> None:

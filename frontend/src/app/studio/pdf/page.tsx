@@ -28,10 +28,10 @@ import { VoicePicker } from "@/components/ui/voice-picker";
 import { useVoicePreview } from "@/components/voice-preview-provider";
 import {
   api,
-  ApiError,
   DocProfileSummaryOut,
   DocTypeOption,
   DetailLevelOption,
+  formatUiError,
   PdfJobStatusOut,
   PdfProjectDetailOut,
   PdfProjectSummaryOut,
@@ -205,7 +205,8 @@ export default function PdfStudioPage() {
         pollFailCountRef.current += 1;
         if (pollFailCountRef.current >= 6) {
           stopPolling();
-          setErrorMsg(err instanceof ApiError ? err.message : "Failed to fetch job status.");
+          const msg = formatUiError(err, "Failed to fetch job status.");
+          if (msg) setErrorMsg(msg);
         }
       }
     },
@@ -244,7 +245,8 @@ export default function PdfStudioPage() {
           startPolling(projectId);
         }
       } catch (err) {
-        setErrorMsg(err instanceof ApiError ? err.message : "Failed to open project.");
+        const msg = formatUiError(err, "Failed to open project.");
+        if (msg) setErrorMsg(msg);
       }
     },
     [startPolling]
@@ -264,7 +266,8 @@ export default function PdfStudioPage() {
         );
       }
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Failed to load PDF library.");
+      const msg = formatUiError(err, "Failed to load PDF library.");
+      if (msg) setErrorMsg(msg);
     } finally {
       setLoadingLibrary(false);
     }
@@ -308,7 +311,8 @@ export default function PdfStudioPage() {
       await loadLibrary();
       await openProject(created.id);
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "PDF upload failed.");
+      const msg = formatUiError(err, "PDF upload failed.");
+      if (msg) setErrorMsg(msg);
     } finally {
       setUploading(false);
     }
@@ -325,7 +329,8 @@ export default function PdfStudioPage() {
       }
       await loadLibrary();
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Delete failed.");
+      const msg = formatUiError(err, "Delete failed.");
+      if (msg) setErrorMsg(msg);
     }
   }
 
@@ -369,7 +374,8 @@ export default function PdfStudioPage() {
       stopPolling();
       router.push("/library");
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Could not start video generation.");
+      const msg = formatUiError(err, "Could not start video generation.");
+      if (msg) setErrorMsg(msg);
     } finally {
       generatingLockRef.current = false;
     }
@@ -399,7 +405,8 @@ export default function PdfStudioPage() {
       setJobStatus(next);
       startPolling(activeProject.id);
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Could not retry failed pages.");
+      const msg = formatUiError(err, "Could not retry failed pages.");
+      if (msg) setErrorMsg(msg);
     } finally {
       generatingLockRef.current = false;
     }
@@ -413,7 +420,8 @@ export default function PdfStudioPage() {
       setJobStatus(st);
       startPolling(activeProject.id);
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Could not rebuild video.");
+      const msg = formatUiError(err, "Could not rebuild video.");
+      if (msg) setErrorMsg(msg);
     }
   }
 
@@ -668,9 +676,6 @@ export default function PdfStudioPage() {
                     <span className="px-2.5 py-1 rounded-full text-[11px] font-mono bg-[var(--surface-2)] border border-[var(--border-hairline)] text-[var(--text-muted)] capitalize">
                       {detailLevel} &bull; {speed.toFixed(2)}x
                     </span>
-                    <Link href="/library" className="text-xs font-mono text-indigo-400 hover:underline ml-1">
-                      &larr; Library
-                    </Link>
                   </div>
                 </div>
 

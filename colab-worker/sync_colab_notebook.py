@@ -7,6 +7,7 @@ ROOT = Path(__file__).resolve().parents[1]
 SERVER_PY = ROOT / "colab-worker" / "server.py"
 WORKER_SERVER_PY = ROOT / "colab-worker" / "worker_server.py"
 NB_PATH = ROOT / "colab-worker" / "index_tts2_worker.ipynb"
+MAIN_NB_PATH = ROOT / "main_colab.ipynb"
 MODAL_PATH = ROOT / "frontend" / "src" / "components" / "colab-setup-modal.tsx"
 
 server_bytes = SERVER_PY.read_bytes()
@@ -300,12 +301,12 @@ def _verify_public_health(url: str) -> tuple[bool, str]:
         time.sleep(2.0)
     return False, last_err
 
-# 5. Start Cloudflare tunnel & verify 200 OK (fallback to --protocol http2 if QUIC fails)
-cf_proc, public_url = _launch_cloudflared()
+# 5. Start Cloudflare tunnel with --protocol http2 first (fallback to quic) & verify 200 OK
+cf_proc, public_url = _launch_cloudflared(protocol="http2")
 verified, last_err = _verify_public_health(public_url)
 if not verified:
-    print(f"QUIC tunnel check failed ({last_err}) — retrying with --protocol http2...", flush=True)
-    cf_proc, public_url = _launch_cloudflared(protocol="http2")
+    print(f"HTTP/2 tunnel check failed ({last_err}) — retrying with --protocol quic...", flush=True)
+    cf_proc, public_url = _launch_cloudflared(protocol="quic")
     verified, last_err = _verify_public_health(public_url)
 
 if not verified:
@@ -365,6 +366,29 @@ nb = {
 
 NB_PATH.write_text(json.dumps(nb, indent=2), encoding="utf-8")
 
+main_nb = {
+    "nbformat": 4,
+    "nbformat_minor": 5,
+    "metadata": nb["metadata"],
+    "cells": [
+        {
+            "cell_type": "code",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": [line + "\n" for line in CELL_1.splitlines()],
+        },
+        {
+            "cell_type": "code",
+            "execution_count": None,
+            "metadata": {},
+            "outputs": [],
+            "source": [line + "\n" for line in CELL_2.splitlines()],
+        },
+    ],
+}
+MAIN_NB_PATH.write_text(json.dumps(main_nb, indent=2), encoding="utf-8")
+
 modal_src = MODAL_PATH.read_text(encoding="utf-8")
 modal_src = re.sub(
     r"const COLAB_CELL_1 = .*?;\n\nconst COLAB_CELL_2 = .*?;\n\nexport function ColabSetupActions",
@@ -373,4 +397,4 @@ modal_src = re.sub(
     flags=re.DOTALL,
 )
 MODAL_PATH.write_text(modal_src, encoding="utf-8")
-print("Synced colab-worker/worker_server.py, index_tts2_worker.ipynb, and colab-setup-modal.tsx successfully.")
+print("Synced colab-worker/worker_server.py, index_tts2_worker.ipynb, main_colab.ipynb, and colab-setup-modal.tsx successfully.")

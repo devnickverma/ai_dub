@@ -320,6 +320,18 @@ def _clamp_speed(speed: float, has_pauses: bool = False) -> float:
     return round(round(clamped / 0.05) * 0.05, 2)
 
 
+def _make_silence_wav(duration_ms: int, sample_rate: int = 24000) -> bytes:
+    """Create a 24 kHz mono 16-bit PCM silence WAV of duration_ms."""
+    n_samples = max(1, int(round(sample_rate * (max(50, duration_ms) / 1000.0))))
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * n_samples)
+    return buf.getvalue()
+
+
 def _stitch_wav_chunks(wav_list: list[bytes]) -> tuple[bytes, float]:
     """Repair streaming WAV headers on each chunk and concatenate PCM frames into one 24kHz mono WAV."""
     if len(wav_list) == 1:
@@ -497,6 +509,35 @@ async def synthesize_deepgram_flux_detailed(
 
     async with httpx.AsyncClient(timeout=60.0) as client:
         for chunk in chunks:
+            if selected_voice.startswith("aura-") and _CANONICAL_PAUSE_RE.search(chunk):
+                parts = re.split(r"(\{pause:\{duration_ms:\d+\}\})", chunk)
+                for part in parts:
+                    tok = part.strip()
+                    if not tok:
+                        continue
+                    m_pause = re.fullmatch(r"\{pause:\{duration_ms:(\d+)\}\}", tok)
+                    if m_pause:
+                        wav_chunks.append(_make_silence_wav(int(m_pause.group(1))))
+                        total_breaks += 1
+                        continue
+                    async with _get_tts_semaphore():
+                        raw_bytes, meta = await _synthesize_single_chunk(
+                            client=client,
+                            api_key=api_key,
+                            chunk_text=tok,
+                            voice_id=selected_voice,
+                            speed=speed,
+                            expressivity=expressivity,
+                        )
+                    wav_chunks.append(raw_bytes)
+                    try:
+                        total_dg_chars += int(meta.get("dg-char-count") or 0)
+                    except ValueError:
+                        pass
+                    if meta.get("dg-warnings"):
+                        warnings.append(meta["dg-warnings"])
+                continue
+
             async with _get_tts_semaphore():
                 raw_bytes, meta = await _synthesize_single_chunk(
                     client=client,

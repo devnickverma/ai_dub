@@ -1,6 +1,7 @@
 """Phase 5 Video Dubbing service: multilingual Nova-3 STT, F0 pitch gender matching, dB/distance matching & FFmpeg mux."""
 
 import asyncio
+import io
 import json
 import re
 import shutil
@@ -13,7 +14,7 @@ import httpx
 import numpy as np
 from fastapi import HTTPException
 
-from app.services import gemini_service, video_service
+from app.services import deepgram_service, gemini_service, video_service
 
 DEEPGRAM_LISTEN_URL = "https://api.deepgram.com/v1/listen"
 
@@ -26,10 +27,17 @@ CLOUD_SPEAKER_VOICES: list[str] = [
 ]
 
 # Pitch-tier voice buckets (Hz)
-DEEP_MALE_VOICES = ["aura-2-zeus-en", "aura-2-odysseus-en"]                     # median_f0 < 120 Hz
-MID_MALE_VOICES = ["aura-2-apollo-en", "aura-2-orion-en", "aura-2-arcas-en", "aura-2-aries-en"]  # 120 <= f0 < 165 Hz
-WARM_FEMALE_VOICES = ["aura-2-thalia-en", "aura-2-helena-en", "aura-2-hera-en"]   # 165 <= f0 < 215 Hz
-BRIGHT_FEMALE_VOICES = ["aura-2-andromeda-en", "aura-2-athena-en", "aura-2-asteria-en"]  # f0 >= 215 Hz
+DEEP_MALE_VOICES = ["aura-2-zeus-en", "aura-2-odysseus-en", "aura-2-draco-en"]
+MID_MALE_VOICES = [
+    "aura-2-apollo-en",
+    "aura-2-orion-en",
+    "aura-2-arcas-en",
+    "aura-2-aries-en",
+    "aura-2-hermes-en",
+    "aura-2-hyperion-en",
+]
+WARM_FEMALE_VOICES = ["aura-2-thalia-en", "aura-2-helena-en", "aura-2-hera-en", "aura-2-luna-en"]
+BRIGHT_FEMALE_VOICES = ["aura-2-andromeda-en", "aura-2-athena-en", "aura-2-asteria-en", "aura-2-phoebe-en"]
 
 LANG_NAMES: dict[str, str] = {
     "EN": "English",
@@ -227,7 +235,10 @@ def _split_words_by_speaker(
     runs: list[list[dict[str, Any]]] = []
     for w in words:
         spk = int(w["speaker"]) if w.get("speaker") is not None else fallback_spk
-        if not runs or runs[-1][0]["_spk"] != spk:
+        w_start = float(w.get("start") or 0.0)
+        prev_end = float(runs[-1][-1].get("end") or w_start) if runs else w_start
+        pause_split = bool(runs) and (w_start - prev_end) >= 0.35
+        if not runs or runs[-1][0]["_spk"] != spk or pause_split:
             runs.append([{"_spk": spk, **w}])
         else:
             runs[-1].append({"_spk": spk, **w})
@@ -262,7 +273,7 @@ def _split_words_by_speaker(
                 else:
                     smoothed.append(run)
             else:
-                if smoothed and smoothed[-1][0]["_spk"] == run[0]["_spk"]:
+                if smoothed and smoothed[-1][0]["_spk"] == run[0]["_spk"] and gap_from_prev < 0.35:
                     smoothed[-1].extend(run)
                 else:
                     smoothed.append(run)
@@ -292,6 +303,15 @@ def _split_words_by_speaker(
     return out
 
 
+def _is_short_intense_cue(text: str) -> bool:
+    """Detect short exclamatory/question cues (e.g. 'I... win!') that must not be merged away."""
+    clean = (text or "").strip()
+    if not clean:
+        return False
+    words = clean.split()
+    return len(words) <= 4 and any(p in clean for p in ("!", "?", "！", "？", "..."))
+
+
 def _postprocess_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Drop non-speech/punctuation-only lines, merge close same-speaker fragments, and clamp overlaps."""
     filtered = [
@@ -307,29 +327,37 @@ def _postprocess_segments(segments: list[dict[str, Any]]) -> list[dict[str, Any]
 
     merged: list[dict[str, Any]] = []
     for seg in filtered:
+        seg_copy = dict(seg)
+        seg_copy["short_intense_cue"] = _is_short_intense_cue(str(seg_copy.get("source_text") or ""))
         if merged:
             prev = merged[-1]
-            gap = float(seg["start"]) - float(prev["end"])
+            gap = float(seg_copy["start"]) - float(prev["end"])
             prev_dur = float(prev["end"]) - float(prev["start"])
-            cur_dur = float(seg["end"]) - float(seg["start"])
+            cur_dur = float(seg_copy["end"]) - float(seg_copy["start"])
+            prev_intense = _is_short_intense_cue(str(prev.get("source_text") or ""))
+            cur_intense = bool(seg_copy["short_intense_cue"])
             is_broken_fragment = (
-                prev_dur < 0.35
-                or cur_dur < 0.35
-                or _strip_punct_len(prev["source_text"]) <= 2
-                or _strip_punct_len(seg["source_text"]) <= 2
+                not prev_intense
+                and not cur_intense
+                and (
+                    prev_dur < 0.35
+                    or cur_dur < 0.35
+                    or _strip_punct_len(prev["source_text"]) <= 2
+                    or _strip_punct_len(seg_copy["source_text"]) <= 2
+                )
             )
-            # Only join sub-0.15s broken word fragments; do NOT merge across pauses
-            if prev["speaker_label"] == seg["speaker_label"] and gap <= 0.15 and is_broken_fragment:
-                prev["end"] = round(max(float(prev["end"]), float(seg["end"])), 3)
-                prev["source_text"] = _join_segment_texts(prev["source_text"], seg["source_text"])
+            # Only join sub-0.15s broken word fragments; never merge short intense cues or pauses
+            if prev["speaker_label"] == seg_copy["speaker_label"] and gap <= 0.15 and is_broken_fragment:
+                prev["end"] = round(max(float(prev["end"]), float(seg_copy["end"])), 3)
+                prev["source_text"] = _join_segment_texts(prev["source_text"], seg_copy["source_text"])
                 langs = list(prev.get("detected_languages") or [])
-                for lg in seg.get("detected_languages") or []:
+                for lg in seg_copy.get("detected_languages") or []:
                     if lg not in langs:
                         langs.append(lg)
                 prev["detected_languages"] = langs or ["en"]
                 prev["detected_language"] = prev["detected_languages"][0]
                 continue
-        merged.append(dict(seg))
+        merged.append(seg_copy)
 
     # Clamp any remaining overlaps so two dubbed tracks never talk over each other
     for i in range(len(merged) - 1):
@@ -381,11 +409,20 @@ def parse_deepgram_utterances(dg_json: dict[str, Any], default_lang: str = "en")
         else:
             utt_spk = 0
 
-        if len(set(word_spks)) > 1:
+        if len(set(word_spks)) > 1 or any(
+            float(utt_words[k + 1].get("start") or 0.0) - float(utt_words[k].get("end") or 0.0) >= 0.35
+            for k in range(len(utt_words) - 1)
+        ):
             for s in _split_words_by_speaker(utt_words, utt_spk, fb_lang):
                 s["index"] = len(segments)
                 segments.append(s)
         else:
+            if utt_words:
+                w_start = float(utt_words[0].get("start") or start)
+                w_end = float(utt_words[-1].get("end") or end)
+                if w_end > w_start + 0.12:
+                    start = round(w_start, 3)
+                    end = round(max(start + 0.25, w_end), 3)
             final_spk = word_spks[0] if (utt.get("speaker") is None and word_spks) else utt_spk
             langs = _extract_word_languages(utt_words, fb_lang)
             segments.append(
@@ -626,13 +663,20 @@ async def _rescue_active_gaps(
     return rescued
 
 
-async def transcribe_deepgram_nova3(api_key: str, audio_wav_bytes: bytes) -> list[dict[str, Any]]:
+async def transcribe_deepgram_nova3(
+    api_key: str,
+    audio_wav_bytes: bytes,
+    language: str = "multi",
+) -> list[dict[str, Any]]:
     """
-    Call Deepgram Nova-3 prerecorded STT with multilingual auto-detect (language=multi).
-    If Pass 1 shows a single dominant non-English language (>=80% of segments, not bilingual
-    code-switching), automatically refine with language=<dominant_lang> and rescue any
-    active vocal gaps so short interjections and proper nouns are never dropped.
+    Call Deepgram Nova-3 prerecorded STT with multilingual auto-detect (language=multi) or pinned language.
     """
+    req_lang = (language or "multi").strip() or "multi"
+    if req_lang != "multi":
+        raw_pinned = await _call_deepgram_nova3(api_key, audio_wav_bytes, language=req_lang)
+        segs_pinned = parse_deepgram_utterances(raw_pinned, default_lang=req_lang)
+        return await _rescue_active_gaps(api_key, audio_wav_bytes, segs_pinned, req_lang)
+
     raw_multi = await _call_deepgram_nova3(api_key, audio_wav_bytes, language="multi")
     segs_multi = parse_deepgram_utterances(raw_multi, default_lang="en")
     chosen_segs = segs_multi
@@ -730,6 +774,160 @@ def _acoustic_lean_for_f0(f0_p35: float) -> str:
     if f0_p35 < 195.0:
         return "ambiguous"
     return "female"
+
+
+def _estimate_spectral_centroid_hz(samples: np.ndarray, sr: int) -> float:
+    """Compute magnitude-weighted spectral centroid in Hz."""
+    if samples.size < 256 or sr <= 0:
+        return 0.0
+    win = samples[: min(len(samples), sr * 2)]
+    mag = np.abs(np.fft.rfft(win))
+    freqs = np.fft.rfftfreq(len(win), d=1.0 / sr)
+    denom = float(np.sum(mag))
+    if denom <= 1e-9:
+        return 0.0
+    return round(float(np.sum(freqs * mag) / denom), 1)
+
+
+def refine_and_split_speakers(
+    source_wav: Path,
+    utterances: list[dict[str, Any]],
+    max_speakers: int = 8,
+) -> list[dict[str, Any]]:
+    """Iteratively split over-merged diarized clusters up to max_speakers using F0, RMS, and spectral centroid."""
+    if not utterances or len(utterances) < 4 or not source_wav.is_file():
+        return utterances
+    try:
+        samples, sr = _read_wav_mono_float(source_wav)
+    except Exception:
+        return utterances
+    if samples.size == 0 or sr <= 0:
+        return utterances
+
+    refined = [dict(u) for u in utterances]
+    seg_feats: list[tuple[Optional[float], float, float]] = []
+    for u in refined:
+        i0 = max(0, int(float(u.get("start", 0.0)) * sr))
+        i1 = min(len(samples), int(float(u.get("end", 0.0)) * sr))
+        sl = samples[i0:i1]
+        f0 = estimate_f0_hz_from_samples(sl, sr)
+        rms_db, _ = _measure_active_rms_and_peak_db(sl, sr)
+        sc_hz = _estimate_spectral_centroid_hz(sl, sr)
+        seg_feats.append((f0, rms_db, sc_hz))
+
+    for _round in range(max(1, max_speakers)):
+        by_spk: dict[int, list[int]] = {}
+        for idx, u in enumerate(refined):
+            by_spk.setdefault(int(u.get("speaker", 0)), []).append(idx)
+        next_spk_id = (max(by_spk.keys()) + 1) if by_spk else 1
+        if next_spk_id >= max_speakers:
+            break
+
+        split_happened = False
+        for spk_id, idxs in sorted(by_spk.items(), key=lambda kv: len(kv[1]), reverse=True):
+            if next_spk_id >= max_speakers:
+                break
+            if len(idxs) < 4:
+                continue
+            f0_pairs = [(idx, seg_feats[idx][0]) for idx in idxs if seg_feats[idx][0] is not None]
+            rms_pairs = [(idx, seg_feats[idx][1]) for idx in idxs]
+            sc_pairs = [(idx, seg_feats[idx][2]) for idx in idxs if seg_feats[idx][2] > 0.0]
+
+            f0_vals = [v for _, v in f0_pairs if v is not None]
+            rms_vals = [v for _, v in rms_pairs]
+            sc_vals = [v for _, v in sc_pairs]
+
+            f0_spread = (float(np.percentile(f0_vals, 85)) - float(np.percentile(f0_vals, 15))) if len(f0_vals) >= 4 else 0.0
+            rms_spread = (float(np.percentile(rms_vals, 85)) - float(np.percentile(rms_vals, 15))) if len(rms_vals) >= 4 else 0.0
+            sc_spread = (float(np.percentile(sc_vals, 85)) - float(np.percentile(sc_vals, 15))) if len(sc_vals) >= 4 else 0.0
+
+            high_group: list[int] = []
+            low_group: list[int] = []
+            if f0_spread >= 28.0:
+                pivot = float(np.median(f0_vals))
+                high_group = [idx for idx, v in f0_pairs if v is not None and v >= pivot]
+                low_group = [idx for idx, v in f0_pairs if v is not None and v < pivot]
+            elif rms_spread >= 5.0:
+                pivot = float(np.median(rms_vals))
+                high_group = [idx for idx, v in rms_pairs if v >= pivot]
+                low_group = [idx for idx, v in rms_pairs if v < pivot]
+            elif sc_spread >= 350.0:
+                pivot = float(np.median(sc_vals))
+                high_group = [idx for idx, v in sc_pairs if v >= pivot]
+                low_group = [idx for idx, v in sc_pairs if v < pivot]
+
+            if len(high_group) >= 2 and len(low_group) >= 2:
+                new_spk = next_spk_id
+                next_spk_id += 1
+                for idx in high_group:
+                    refined[idx]["speaker"] = new_spk
+                    refined[idx]["speaker_label"] = f"Speaker {new_spk}"
+                print(
+                    f"[SPEAKER_SPLIT] split Speaker {spk_id} -> Speaker {spk_id} ({len(low_group)}) + Speaker {new_spk} ({len(high_group)})",
+                    flush=True,
+                )
+                split_happened = True
+                break
+
+        if not split_happened:
+            break
+
+    for idx, u in enumerate(refined):
+        u["speaker_slot"] = f"slot_{int(u.get('speaker', 0))}"
+        u["index"] = idx
+    return refined
+
+
+def build_locked_cast_voice_bank(
+    speaker_profiles: dict[str, dict[str, Any]],
+    utterances: list[dict[str, Any]],
+    speaker_refs: Optional[dict[int, Path]] = None,
+) -> dict[str, dict[str, Any]]:
+    """Build a deterministic per-project cast voice bank mapping each speaker slot to role + voice seed."""
+    assign_voices_from_profiles(speaker_profiles)
+    bank: dict[str, dict[str, Any]] = {}
+    used_voices: set[str] = set()
+    all_pool = DEEP_MALE_VOICES + MID_MALE_VOICES + WARM_FEMALE_VOICES + BRIGHT_FEMALE_VOICES
+
+    for spk_label in sorted(speaker_profiles.keys()):
+        prof = speaker_profiles[spk_label]
+        spk_idx = 0
+        for u in utterances:
+            if u.get("speaker_label") == spk_label:
+                spk_idx = int(u.get("speaker", 0))
+                break
+        seed_vid = str(prof.get("voice_id") or "aura-2-apollo-en")
+        if seed_vid in used_voices:
+            for cand in all_pool:
+                if cand not in used_voices:
+                    seed_vid = cand
+                    break
+        used_voices.add(seed_vid)
+        prof["seed_voice_id"] = seed_vid
+
+        archetype = str(prof.get("archetype") or "").strip().lower()
+        if "narrat" in archetype:
+            cast_role = "narrator"
+        elif "elder" in archetype or "villain" in archetype or "antagonist" in archetype:
+            cast_role = "antagonist"
+        elif spk_idx == 0:
+            cast_role = "protagonist"
+        else:
+            cast_role = "subordinate"
+        prof["cast_role"] = cast_role
+        prof["speaker_slot"] = f"slot_{spk_idx}"
+
+        has_clean_source = bool(speaker_refs and speaker_refs.get(spk_idx) and speaker_refs[spk_idx].is_file())
+        bank[spk_label] = {
+            "speaker_slot": f"slot_{spk_idx}",
+            "speaker_index": spk_idx,
+            "cast_role": cast_role,
+            "gender": prof.get("inferred_gender", "unknown"),
+            "age_group": prof.get("age_group", "adult"),
+            "seed_voice_id": seed_vid,
+            "has_clean_source_ref": has_clean_source,
+        }
+    return bank
 
 
 def _bucket_for_gender_age_and_f0(
@@ -911,6 +1109,254 @@ async def confirm_speaker_genders_with_gemini(
     return profiles
 
 
+def extract_cue_keyframes_jpeg(source_video: Path, start_sec: float, end_sec: float, max_frames: int = 2) -> list[bytes]:
+    """Extract 1-2 low-res JPEG keyframes around the cue midpoint without uploading the video."""
+    if not source_video.is_file():
+        return []
+    ffmpeg_bin = _get_ffmpeg_bin()
+    mid = max(0.0, (float(start_sec) + float(end_sec)) * 0.5)
+    offsets = [mid] if max_frames <= 1 else [max(0.0, mid - 0.3), mid + 0.3]
+    frames: list[bytes] = []
+    for ts in offsets[:max_frames]:
+        try:
+            res = subprocess.run(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-ss",
+                    f"{ts:.3f}",
+                    "-i",
+                    str(source_video),
+                    "-frames:v",
+                    "1",
+                    "-vf",
+                    "scale=480:-2",
+                    "-q:v",
+                    "6",
+                    "-f",
+                    "image2",
+                    "pipe:1",
+                ],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=15,
+            )
+            if res.returncode == 0 and len(res.stdout) > 500:
+                frames.append(res.stdout)
+        except Exception:
+            pass
+    return frames
+
+
+async def inspect_cue_demographics_with_frames(
+    api_key: str,
+    source_video: Path,
+    start_sec: float,
+    end_sec: float,
+    source_text: str,
+    fallback_gender: str = "male",
+) -> dict[str, Any]:
+    """Lightweight Gemini keyframe + snippet demographic/emotion check for new/gray-zone speakers."""
+    default_out = {
+        "demographic_bucket": "female" if fallback_gender == "female" else "male",
+        "cast_role": "subordinate",
+        "emotion": "neutral",
+        "intensity": 0.55,
+    }
+    if not api_key:
+        return default_out
+    frames = await asyncio.to_thread(extract_cue_keyframes_jpeg, source_video, start_sec, end_sec, 2)
+    prompt = (
+        "Identify the speaking character's demographic bucket, cast role, emotion, and intensity (0.0-1.0) "
+        "from these 1-2 video keyframes and dialogue snippet.\n"
+        f"Dialogue snippet ({start_sec:.2f}s-{end_sec:.2f}s): {source_text.strip()}\n"
+        "Return ONLY valid JSON:\n"
+        '{"demographic_bucket": "male|female|old_lady|old_man|kid", '
+        '"cast_role": "narrator|protagonist|antagonist|subordinate", '
+        '"emotion": "neutral|angry|triumphant|fearful|sad|excited|whisper", '
+        '"intensity": 0.55}'
+    )
+    contents: list[Any] = [prompt]
+    for jpeg in frames:
+        try:
+            from google.genai import types as genai_types
+
+            contents.append(genai_types.Part.from_bytes(data=jpeg, mime_type="image/jpeg"))
+        except Exception:
+            pass
+    try:
+        raw, _, _ = await gemini_service.generate_with_fallback(
+            api_key=api_key,
+            contents=contents if len(contents) > 1 else prompt,
+            page_number=1,
+            dims="dub_cue_demo",
+            raw_text_len=len(prompt),
+        )
+        txt = (raw or "").strip()
+        if txt.startswith("```"):
+            txt = re.sub(r"^```[a-zA-Z]*\s*", "", txt)
+            txt = re.sub(r"\s*```$", "", txt).strip()
+        parsed = json.loads(txt)
+        if isinstance(parsed, dict):
+            bucket = str(parsed.get("demographic_bucket") or default_out["demographic_bucket"]).strip().lower()
+            if bucket not in ("male", "female", "old_lady", "old_man", "kid"):
+                bucket = default_out["demographic_bucket"]
+            role = str(parsed.get("cast_role") or "subordinate").strip().lower()
+            if role not in ("narrator", "protagonist", "antagonist", "subordinate"):
+                role = "subordinate"
+            emotion = str(parsed.get("emotion") or "neutral").strip().lower()
+            intensity = max(0.0, min(1.0, float(parsed.get("intensity", 0.55))))
+            return {
+                "demographic_bucket": bucket,
+                "cast_role": role,
+                "emotion": emotion,
+                "intensity": round(intensity, 2),
+            }
+    except Exception:
+        pass
+    return default_out
+
+
+EMOTION_LABELS = (
+    "triumphant",
+    "angry",
+    "fearful",
+    "desperate",
+    "determined",
+    "excited",
+    "sad",
+    "whisper",
+    "neutral",
+)
+
+_EMOTION_TEXT_MAP: dict[str, str] = {
+    "triumphant": "triumphant battle cry",
+    "angry": "fierce angry shout",
+    "fearful": "shocked fearful gasp",
+    "desperate": "desperate urgent warning",
+    "determined": "intense determined resolve",
+    "excited": "energetic excited delivery",
+    "sad": "somber emotional sorrow",
+    "whisper": "quiet tense whisper",
+    "neutral": "calm steady narration",
+}
+
+
+def classify_cue_emotion(
+    source_text: str,
+    adapted_text: str,
+    *,
+    rms_db: float = -24.0,
+    clip_ref_db: Optional[float] = -18.0,
+    f0_hz: Optional[float] = None,
+    duration_sec: float = 1.5,
+    gemini_hint: Optional[dict[str, Any]] = None,
+) -> dict[str, Any]:
+    """Classify per-cue acting emotion from text, punctuation, RMS/F0 acoustics, and optional Gemini hint."""
+    src = (source_text or "").strip()
+    en = (adapted_text or "").strip()
+    combo = f"{src} {en}".lower()
+    ref_db = float(clip_ref_db) if clip_ref_db is not None else -18.0
+
+    label = "neutral"
+    intensity = 0.35
+
+    hint_lbl = str((gemini_hint or {}).get("emotion") or "").strip().lower()
+    if hint_lbl in EMOTION_LABELS and hint_lbl != "neutral":
+        label = hint_lbl
+        intensity = max(0.35, min(1.0, float((gemini_hint or {}).get("intensity", 0.65))))
+    else:
+        has_excl = "!" in en or "！" in src or "!" in src
+        has_ques = "?" in en or "？" in src or "?" in src
+        is_quiet = rms_db <= min(-34.0, ref_db - 10.0) and not has_excl
+        is_loud = rms_db >= (ref_db - 2.5)
+        high_f0 = f0_hz is not None and f0_hz >= 200.0
+
+        if any(k in combo for k in ("win", "yes!", "got it", "we did", "勝", "やった", "よっしゃ")):
+            label, intensity = "triumphant", 0.84
+        elif any(k in combo for k in ("damn", "hell", "bastard", "ridiculous", "shut up", "くそ", "ちくしょう", "ふざけ")):
+            label, intensity = "angry", 0.86
+        elif any(k in combo for k in ("collaps", "fall", "watch out", "careful", "danger", "run", "崩", "危", "だめ")):
+            label, intensity = "desperate", 0.80
+        elif any(k in combo for k in ("impossible", "no way", "what?", "huh?", "な", "えっ", "まさか")) and (has_ques or "..." in en):
+            label, intensity = "fearful", 0.68
+        elif any(k in combo for k in ("sorry", "lost", "dead", "pain", "cry", "ごめん", "すまない")):
+            label, intensity = "sad", 0.64
+        elif is_quiet:
+            label, intensity = "whisper", 0.48
+        elif any(k in combo for k in ("defeat", "never", "must", "power", "stop", "fight", "enemy", "倒")) or (has_excl and (is_loud or high_f0)):
+            label, intensity = "determined", 0.76
+        elif has_excl or is_loud or high_f0:
+            label, intensity = "excited", 0.72
+        elif has_ques:
+            label, intensity = "fearful", 0.56
+        elif rms_db >= (ref_db - 6.0):
+            label, intensity = "determined", 0.60
+
+    if duration_sec < 0.5 and intensity > 0.5:
+        intensity = max(0.45, intensity - 0.08)
+
+    emo_alpha = round(max(0.25, min(0.70, 0.25 + 0.45 * intensity)), 2)
+    emo_text = _EMOTION_TEXT_MAP.get(label, "calm steady narration")
+    return {
+        "emotion_label": label,
+        "emotion_intensity": round(intensity, 2),
+        "emo_text": emo_text,
+        "emo_alpha": emo_alpha,
+    }
+
+
+def gate_emo_audio_slice(
+    vocals_wav: Path,
+    start_sec: float,
+    end_sec: float,
+    out_path: Path,
+) -> tuple[Optional[bytes], str]:
+    """Extract & gate isolated vocal cue for IndexTTS-2 emo_audio; return (bytes, 'audio_and_text') or (None, 'text_only')."""
+    dur = max(0.0, float(end_sec) - float(start_sec))
+    if dur < 0.45 or not vocals_wav.is_file():
+        return None, "text_only"
+    ffmpeg_bin = _get_ffmpeg_bin()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    res = subprocess.run(
+        [
+            ffmpeg_bin,
+            "-y",
+            "-ss",
+            f"{float(start_sec):.3f}",
+            "-to",
+            f"{float(end_sec):.3f}",
+            "-i",
+            str(vocals_wav),
+            "-ac",
+            "1",
+            "-ar",
+            "24000",
+            "-c:a",
+            "pcm_s16le",
+            str(out_path),
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    if res.returncode != 0 or not out_path.is_file() or out_path.stat().st_size <= 1000:
+        out_path.unlink(missing_ok=True)
+        return None, "text_only"
+    try:
+        samples, sr = _read_wav_mono_float(out_path)
+        rms_db, peak_db = _measure_active_rms_and_peak_db(samples, sr)
+        snr_db = _estimate_wav_snr_db(samples, sr)
+        if rms_db < -42.0 or peak_db >= -0.2 or snr_db < 4.0:
+            out_path.unlink(missing_ok=True)
+            return None, "text_only"
+        wav_bytes = out_path.read_bytes()
+        out_path.unlink(missing_ok=True)
+        return wav_bytes, "audio_and_text"
+    except Exception:
+        out_path.unlink(missing_ok=True)
+        return None, "text_only"
+
+
 def snap_segments_to_vocal_onset(
     vocals_wav: Path,
     segments: list[dict[str, Any]],
@@ -1007,12 +1453,85 @@ def compute_segment_orig_rms_db(
     return seg_dbs, clip_ref_db
 
 
+def _estimate_wav_snr_db(samples: np.ndarray, sr: int) -> float:
+    """Estimate speech-to-noise SNR in dB using 25 ms frame RMS percentiles."""
+    frame_len = max(1, int(sr * 0.025))
+    n_frames = len(samples) // frame_len
+    if n_frames < 4:
+        return 0.0
+    frames = samples[: n_frames * frame_len].reshape(n_frames, frame_len)
+    rms = np.sqrt(np.mean(frames * frames, axis=1) + 1e-12)
+    db = 20.0 * np.log10(np.maximum(rms, 1e-6))
+    if float(np.std(db)) < 1.0:
+        return 20.0
+    noise_db = float(np.percentile(db, 15))
+    speech_db = float(np.percentile(db, 85))
+    return max(0.0, speech_db - noise_db)
+
+
+def validate_tts_wav_non_empty(wav_bytes: bytes, min_rms_db: float = -55.0) -> tuple[bool, float, float]:
+    """Verify synthesized WAV has non-trivial duration and active speech energy."""
+    if not wav_bytes or len(wav_bytes) < 1000:
+        return False, 0.0, -100.0
+    try:
+        with wave.open(io.BytesIO(wav_bytes), "rb") as wf:
+            sr = wf.getframerate() or 24000
+            nch = wf.getnchannels() or 1
+            raw = wf.readframes(wf.getnframes())
+        samples = np.frombuffer(raw, dtype=np.int16).astype(np.float32) / 32768.0
+        if nch > 1:
+            samples = samples.reshape(-1, nch).mean(axis=1)
+        dur_sec = len(samples) / float(sr)
+        rms_db, _ = _measure_active_rms_and_peak_db(samples, sr)
+        return (dur_sec >= 0.12 and rms_db >= min_rms_db), dur_sec, rms_db
+    except Exception:
+        return False, 0.0, -100.0
+
+
+async def get_or_create_deepgram_seed_ref(
+    api_key: str,
+    voice_id: str,
+    cache_dir: Path,
+) -> Optional[Path]:
+    """Synthesize and cache a clean 24 kHz mono Deepgram seed reference WAV for a voice ID."""
+    if not api_key or not voice_id:
+        return None
+    safe_id = re.sub(r"[^a-zA-Z0-9._-]+", "_", voice_id.strip())
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    ref_path = cache_dir / f"{safe_id}_seed.wav"
+    if ref_path.is_file() and ref_path.stat().st_size >= 8000:
+        return ref_path
+    seed_text = (
+        "Hello, I am speaking clearly with steady pacing, natural expression, "
+        "and balanced vocal tone for reference calibration."
+    )
+    try:
+        wav_bytes, _, _ = await deepgram_service.synthesize_deepgram_flux_detailed(
+            api_key=api_key,
+            script=seed_text,
+            voice_id=voice_id,
+            speed=1.0,
+            expressivity=0,
+            page_number=1,
+        )
+        ok, _, _ = validate_tts_wav_non_empty(wav_bytes)
+        if ok:
+            ref_path.write_bytes(wav_bytes)
+            return ref_path
+    except Exception as exc:
+        print(f"[REF_SEED_FAIL] voice_id={voice_id} err={type(exc).__name__}: {exc}", flush=True)
+    return None
+
+
 def extract_speaker_reference_clips(
     source_wav: Path,
     segments: list[dict[str, Any]],
     ref_path_fn: Any,
+    min_clean_dur_sec: float = 2.5,
+    min_snr_db: float = 6.0,
+    min_rms_db: float = -42.0,
 ) -> dict[int, Path]:
-    """Slice one clean 3.5-5.0s continuous reference WAV clip per detected speaker (never >5s)."""
+    """Pool clean vocal segments per speaker up to 6-10s (24 kHz mono PCM WAV), gated by duration/SNR/RMS."""
     by_speaker: dict[int, list[dict[str, Any]]] = {}
     for seg in segments:
         by_speaker.setdefault(int(seg["speaker"]), []).append(seg)
@@ -1020,19 +1539,27 @@ def extract_speaker_reference_clips(
     ffmpeg_bin = _get_ffmpeg_bin()
     speaker_refs: dict[int, Path] = {}
     for spk_idx, spk_segs in by_speaker.items():
-        ideal = [s for s in spk_segs if 3.5 <= (s["end"] - s["start"]) <= 5.0]
-        if ideal:
-            chosen = max(ideal, key=lambda s: s["end"] - s["start"])
-            clip_start = float(chosen["start"])
-            clip_dur = min(5.0, max(3.5, float(chosen["end"]) - clip_start))
-        else:
-            chosen = max(spk_segs, key=lambda s: s["end"] - s["start"])
-            clip_start = float(chosen["start"])
-            clip_dur = min(5.0, max(1.0, float(chosen["end"]) - clip_start))
+        # Sort by duration descending (prefer 1.2-8.0s clean turns) and pool up to 8.5s total (min 6s when available)
+        ordered = sorted(
+            spk_segs,
+            key=lambda s: (float(s["end"]) - float(s["start"])),
+            reverse=True,
+        )
+        chosen_slices: list[tuple[float, float]] = []
+        total_dur = 0.0
+        for s in ordered:
+            dur = max(0.2, float(s["end"]) - float(s["start"]))
+            take = min(dur, max(0.5, 9.0 - total_dur))
+            chosen_slices.append((float(s["start"]), take))
+            total_dur += take
+            if total_dur >= 6.5:
+                break
+
         out_path: Path = ref_path_fn(spk_idx)
         out_path.parent.mkdir(parents=True, exist_ok=True)
-        res = subprocess.run(
-            [
+        if len(chosen_slices) == 1:
+            clip_start, clip_dur = chosen_slices[0]
+            cmd = [
                 ffmpeg_bin,
                 "-y",
                 "-ss",
@@ -1048,12 +1575,39 @@ def extract_speaker_reference_clips(
                 "-c:a",
                 "pcm_s16le",
                 str(out_path),
-            ],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-        )
+            ]
+        else:
+            cmd = [ffmpeg_bin, "-y"]
+            filter_parts: list[str] = []
+            concat_in: list[str] = []
+            for idx_sl, (st_s, dur_s) in enumerate(chosen_slices):
+                cmd.extend(["-ss", f"{st_s:.3f}", "-t", f"{dur_s:.3f}", "-i", str(source_wav)])
+                filter_parts.append(f"[{idx_sl}:a]aresample=24000,aformat=channel_layouts=mono[r{idx_sl}]")
+                concat_in.append(f"[r{idx_sl}]")
+            filter_parts.append(f"{''.join(concat_in)}concat=n={len(chosen_slices)}:v=0:a=1[refout]")
+            cmd.extend(["-filter_complex", ";".join(filter_parts), "-map", "[refout]", "-c:a", "pcm_s16le", str(out_path)])
+
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if res.returncode == 0 and out_path.is_file():
-            speaker_refs[spk_idx] = out_path
+            try:
+                samples, sr = _read_wav_mono_float(out_path)
+                dur_sec = len(samples) / float(sr)
+                rms_db, _ = _measure_active_rms_and_peak_db(samples, sr)
+                snr_db = _estimate_wav_snr_db(samples, sr)
+                if dur_sec >= min_clean_dur_sec and rms_db >= min_rms_db and snr_db >= min_snr_db:
+                    speaker_refs[spk_idx] = out_path
+                    print(
+                        f"[REF_GATE] speaker={spk_idx} accepted dur={dur_sec:.2f}s rms={rms_db:.1f}dB snr={snr_db:.1f}dB",
+                        flush=True,
+                    )
+                else:
+                    out_path.unlink(missing_ok=True)
+                    print(
+                        f"[REF_GATE] speaker={spk_idx} rejected dur={dur_sec:.2f}s rms={rms_db:.1f}dB snr={snr_db:.1f}dB",
+                        flush=True,
+                    )
+            except Exception:
+                out_path.unlink(missing_ok=True)
     return speaker_refs
 
 
@@ -1171,9 +1725,9 @@ async def adapt_dubbing_batch(
     hints_block = []
     lines_block = []
     for pos, it in to_translate:
-        slot_sec = max(0.5, float(it["end"]) - float(it["start"]))
-        max_w = max(4, int(round(slot_sec * 2.7)))
-        hints_block.append(f"[{pos}] {it['speaker_label']}, ~{max_w} words max")
+        target_seconds = round(max(0.6, float(it["end"]) - float(it["start"])), 2)
+        max_w = max(4, int(round(target_seconds * 2.7)))
+        hints_block.append(f"[{pos}] {it['speaker_label']}, target_seconds={target_seconds:.2f}s (~{max_w} words max)")
         lines_block.append(f"[{pos}] {str(it['source_text']).strip()}")
 
     prompt = (
@@ -1261,6 +1815,16 @@ def build_ducking_mix_filter(dur_str: str, fade_out_filter: str = "", bg_base_vo
     )
 
 
+def clamp_atempo_for_slot(actual_dur: float, slot_sec: float) -> float:
+    """Compute bounded atempo for a cue slot, protecting short (< 0.8s) exclamations from over-compression."""
+    if slot_sec <= 0.35 or actual_dur <= slot_sec * 1.03:
+        return 1.0
+    ratio = actual_dur / slot_sec
+    if slot_sec < 0.80:
+        return round(max(0.92, min(1.22, ratio)), 3)
+    return round(max(0.85, min(1.35, ratio)), 3)
+
+
 def fit_segment_audio_to_slot(
     seg_wav: Path,
     fitted_wav: Path,
@@ -1310,12 +1874,10 @@ def fit_segment_audio_to_slot(
         if abs(gain_db) >= 0.25:
             base_filters.append(f"volume={gain_db:.2f}dB")
 
-    applied_tempo = 1.0
+    applied_tempo = clamp_atempo_for_slot(actual_dur, slot_sec)
     stretch_filter_rb = None
     stretch_filter_at = None
-    if slot_sec > 0.35 and actual_dur > slot_sec * 1.03:
-        ratio = actual_dur / slot_sec
-        applied_tempo = round(max(0.90, min(1.30, ratio)), 3)
+    if applied_tempo != 1.0:
         stretch_filter_rb = f"rubberband=tempo={applied_tempo:.3f}"
         stretch_filter_at = f"atempo={applied_tempo:.3f}"
 
@@ -1418,12 +1980,17 @@ def build_final_dubbed_video(
 
     for idx, item in enumerate(segment_items):
         raw_wav = Path(item["wav_path"])
-        if not raw_wav.is_file():
-            continue
         start_sec = float(item["start_sec"])
         end_sec = float(item["end_sec"])
+        orig_window = round(max(0.05, end_sec - start_sec), 3)
+        item["orig_window_sec"] = orig_window
+        if not raw_wav.is_file() or raw_wav.stat().st_size < 1000:
+            item["missing_cue_flag"] = True
+            item["dub_dur_sec"] = 0.0
+            item["timing_delta_sec"] = round(-orig_window, 3)
+            continue
         next_start = float(segment_items[idx + 1]["start_sec"]) if idx + 1 < len(segment_items) else end_sec + 1.5
-        max_slot = max(0.35, min((end_sec - start_sec) + 0.25, max(end_sec - start_sec, next_start - start_sec - 0.06)))
+        max_slot = max(0.35, min(orig_window + 0.25, max(orig_window, next_start - start_sec - 0.06)))
         fitted_path = work_dir / f"fitted_{idx:04d}.wav"
         fitted_dur, applied_tempo, dub_after, gain_db, dist_eq = fit_segment_audio_to_slot(
             raw_wav,
@@ -1432,12 +1999,18 @@ def build_final_dubbed_video(
             orig_rms_db=item.get("orig_rms_db"),
             clip_ref_db=clip_ref_db,
         )
+        dub_dur = round(float(fitted_dur or max_slot), 3)
         item["atempo"] = applied_tempo
         item["dub_rms_db_after"] = dub_after
         item["gain_db"] = gain_db
         item["distance_eq"] = dist_eq
+        item["dub_dur_sec"] = dub_dur
+        item["timing_delta_sec"] = round(dub_dur - orig_window, 3)
+        item["short_cue_protected"] = orig_window < 0.80
+        item["drift_flagged"] = abs(item["timing_delta_sec"]) > 0.75
+        item["missing_cue_flag"] = False
         item["fitted_start_sec"] = start_sec
-        item["fitted_end_sec"] = start_sec + float(fitted_dur or max_slot)
+        item["fitted_end_sec"] = start_sec + dub_dur
         fitted_items.append((start_sec, fitted_path))
 
     if subtitle_ass_path is not None and any(it.get("text") for it in segment_items):

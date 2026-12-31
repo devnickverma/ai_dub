@@ -1,5 +1,8 @@
 # AI Audio & Video Dubbing Studio
 
+> **Status: Work in Progress / Pre-Main Verification (`dev` branch)**  
+> Colab GPU worker is currently stopped. Do not merge `dev` into `main` until the manual pre-commit checklist below is signed off.
+
 A multi-user, Bring-Your-Own-Key (BYOK) **AI Audio & Video Dubbing Studio** built with **Next.js**, **FastAPI**, **SQLAlchemy**, and **Neon Postgres / SQLite WAL**, featuring a frosted glassmorphic workspace.
 
 ---
@@ -23,7 +26,8 @@ A multi-user, Bring-Your-Own-Key (BYOK) **AI Audio & Video Dubbing Studio** buil
 - **Line-by-Line Editor (`/studio/pdf/[projectId]/edit`):** Edit scripts per page and rebuild the final MP4.
 
 ### 4. Video Dubbing & Subtitle Studio (`/studio/video`)
-- **Google Colab GPU Voice Cloning (`IndexTTS-2.5`):** Zero-shot multilingual cloning in `EN`, `ZH`, `JA`, `ES`, and `AR` via the strict 2-cell `colab-worker/index_tts2_worker.ipynb` launcher.
+- **Google Colab GPU Voice Cloning (`IndexTTS-2.5` Direct Reference Flow):** Zero-shot multilingual cloning in `EN`, `ZH`, `JA`, `ES`, and `AR` via the strict 2-cell `colab-worker/index_tts2_worker.ipynb` (or root `main_colab.ipynb`) launcher with `USE_DEEPGRAM_SEED_AUDIO=false` (`IndexTTS-2.5` synthesizes directly from extracted source vocals / Colab fallback pool without Deepgram audio-seed uploads).
+- **Persistent Voice Identity & Emotion Decoupling:** SQLite character timeline and voice registry (`voice_registry_service.py`) paired with `Gemini` adaptation/emotion direction (`emo_audio` + `emo_alpha` + `emo_text`), `Deepgram` ASR/diarization, and `FFmpeg` timing/atempo sync.
 - **Automatic Sidechain Ducking & Tight Timing Sync:** Trims lead/trail TTS silence (`-40dB` + `10ms` fades), fits overruns (`atempo <= 1.30x`), normalizes dialogue (`loudnorm=I=-14:TP=-1.5:LRA=11`), and ducks the separated instrumental stem via `sidechaincompress` (`amix=inputs=2:duration=first:normalize=0`).
 - **Transcribe & Subtitles (Deepgram Nova-3):** Extract diarized transcripts directly from uploaded videos and download `.srt`, `.vtt`, or `.txt` files without running Colab GPU.
 
@@ -119,7 +123,27 @@ Open `http://localhost:3000` in your browser.
 
 ---
 
-## Verification & Testing
+## Verification, Upgrades & Known Caveats
+
+### Recent Upgrades Completed (`dev`)
+- **Steps 1–4 Offline Gates:** Speaker embedding verification, emotion direction (`emo_audio` + `emo_alpha` + `emo_text`), voice registry deduplication, and non-overlapping round-trip audit utilities (`backend/tests/test_voice_registry_and_decoupling.py`).
+- **English-Pinned Batch ASR:** Automated per-segment FFmpeg slicing and Deepgram ASR matching against `adapted_text`.
+- **v7 Live 120s Run Summary (`part_02.mp4`, `0:00`–`2:00`, `USE_DEEPGRAM_SEED_AUDIO=false`):**
+  - Dubbing wall-clock: `6m 59s` (`0` HTTP 500s, `0` Deepgram seed ref uploads, `3` unique characters minted, `29/29` non-neutral emotion cues).
+  - Round-trip audit (`0m 21s`): `ok=24`, `drifted=5`, `missing_cue=0`, `low_energy=0`.
+  - English-pinned batch ASR (`0m 31s`): `matched=22`, `mismatched=7`, `blank_or_skipped=0` (`avg_sim=0.821`).
+
+### Known Caveats
+- **Colab GPU Worker Stopped:** The live `trycloudflare.com` Colab worker is currently offline. Start Cell 2 in Colab and update `/settings` before testing live GPU dubbing.
+- **Coarse Fallback Speaker Clustering:** Without an ONNX speaker-embedding model (`fallback_non_onnx`, 40-D acoustic features), speaker clustering can still be coarse and occasionally assign female-bucket labels/seeds to male-cast anime scenes.
+- **Minor ASR Mismatches:** Short cues and proper nouns (e.g., anime character/technique names) can cause minor transcription mismatches in batch ASR checks.
+
+### Manual Pre-Commit Checklist (Before Merging `dev` into `main`)
+- [ ] Start local backend + frontend and verify `/login`, `/dashboard`, `/library`, `/studio/pdf`, `/studio/video`, and `/settings` load cleanly with `/brand/ai-dub-logo.png`.
+- [ ] Confirm `Download .ipynb` in the Colab Setup modal (`/api/worker/notebook`) downloads `index_tts2_worker.ipynb` (`200 OK`).
+- [ ] Manually inspect `output/verify_20261231_v7/part_02_120s_dubbed.mp4` audio/subtitle sync and speaker consistency.
+- [ ] Run a fresh PDF narration smoke check in `/studio/pdf` and confirm progress, ETA, and playback.
+- [ ] Re-verify `git status --short` has zero `.env`, `.ai_dub_jwt_secret`, `*.db`, or `output/` media files staged before committing.
 
 ```bash
 # Backend suite

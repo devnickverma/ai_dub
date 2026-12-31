@@ -41,6 +41,9 @@ class Settings(BaseSettings):
     LOCAL_SQLITE_PATH: str = "ai_dub.db"
     LOCAL_FFMPEG_WORKERS: int = 2
     LOCAL_MODELS_DIR: str = r"D:\ai_dub_models"
+    SPEAKER_EMBEDDING_ONNX_PATH: str = ""
+    USE_VOICE_REGISTRY: bool = True
+    USE_DEEPGRAM_SEED_AUDIO: bool = False
 
     # Optional R2 / S3-compatible object storage (for persistent cloud media)
     OBJECT_STORAGE_ENDPOINT: str = ""

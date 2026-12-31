@@ -1168,3 +1168,55 @@ def test_audio_tools_tts_stt_and_sqlite_wal_mode(v3_ctx, tmp_path, monkeypatch):
     assert "WEBVTT" in body["vtt"]
     assert "Hello world." in body["srt"]
 
+
+def test_pdf_cancel_no_nameerror_and_ffmpeg_threads1_retry(v3_ctx, tmp_path, monkeypatch):
+    from app.services import video_service
+
+    client, _SessionMaker, _storage_dir = v3_ctx
+    _signup_and_add_keys(client, "cancel_user", "canceluser@gmail.com")
+
+    # 1. POST /api/pdf/projects/{id}/cancel returns 200 (no _get_project_state NameError)
+    r_up = client.post(
+        "/api/pdf/projects",
+        files={"file": ("cancel.pdf", _make_sample_pdf_bytes(2), "application/pdf")},
+        data={"title": "Cancel Test PDF"},
+    )
+    assert r_up.status_code == 200, r_up.text
+    pid = r_up.json()["id"]
+
+    r_can = client.post(f"/api/pdf/projects/{pid}/cancel")
+    assert r_can.status_code == 200, r_can.text
+
+    # 2. _extract_ffmpeg_error includes exit code when stderr is empty
+    assert "exit" in video_service._extract_ffmpeg_error("", returncode=1).lower()
+
+    # 3. _build_page_clip_sync retries with -threads 1 on initial multi-thread failure
+    calls = []
+
+    def fake_run(cmd):
+        calls.append(list(cmd))
+        if len(calls) == 1:
+            return 1, "Simulated multi-thread failure"
+        out_path = Path(cmd[-1])
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_bytes(b"FAKE_MP4")
+        return 0, ""
+
+    monkeypatch.setattr(video_service, "_run_subprocess_sync", fake_run)
+    monkeypatch.setattr(video_service, "probe_media_duration", lambda _p: 2.0)
+    monkeypatch.setattr(video_service.settings, "DEMO_LOCAL_MODE", True)
+
+    clip_out = tmp_path / "retry_clip.mp4"
+    dur = video_service._build_page_clip_sync(
+        page_image_bytes=b"\x89PNG\r\n\x1a\n",
+        wav_path=None,
+        clip_out_path=clip_out,
+        work_dir=tmp_path,
+        silent_seconds=2.0,
+    )
+    assert dur == 2.0 and len(calls) == 2
+    idx1 = calls[0].index("-threads")
+    idx2 = calls[1].index("-threads")
+    assert calls[0][idx1 + 1] == "2" and calls[1][idx2 + 1] == "1"
+
+

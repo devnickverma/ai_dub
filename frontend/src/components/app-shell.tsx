@@ -16,7 +16,6 @@ import {
   ShieldCheck,
   Sparkles,
   Volume2,
-  WifiOff,
 } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
 import { ThemeToggle } from "@/components/theme-provider";
@@ -34,7 +33,7 @@ const NAV_ITEMS = [
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const { user, loading, apiOnline, dbError, offline, cloudAiReady, voiceCloningReady, logout } = useAuth();
+  const { user, loading, cloudAiReady, voiceCloningReady, logout } = useAuth();
   const pathname = usePathname();
   const router = useRouter();
   const loggingOutRef = useRef(false);
@@ -98,19 +97,6 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </aside>
 
       <div className="flex-1 flex flex-col min-w-0">
-        {(offline || dbError || !apiOnline) && (
-          <div className="bg-red-950/70 border-b border-red-800/70 px-6 py-2 flex items-center gap-2 text-xs text-red-200">
-            <WifiOff className="w-3.5 h-3.5 shrink-0" />
-            <span>
-              {offline
-                ? "Internet disconnected. Checking connection..."
-                : dbError
-                ? "Database unreachable or backend error. Check database connectivity."
-                : "Server busy or unreachable. Retrying..."}
-            </span>
-          </div>
-        )}
-
         <header className="h-14 border-b border-[var(--border-hairline)] bg-[var(--surface)] px-6 flex items-center justify-between gap-4 shrink-0">
           <div className="flex items-center gap-2">
             <span

@@ -28,8 +28,8 @@ import { StudioSelect } from "@/components/ui/studio-select";
 import { useVoicePreview } from "@/components/voice-preview-provider";
 import {
   api,
-  ApiError,
   DubTtsEngineOption,
+  formatUiError,
   Nova3TranscriptOut,
   TargetLanguageOption,
   VideoJobStatusOut,
@@ -116,7 +116,8 @@ export default function VideoDubbingStudioPage() {
       setProjects(list);
       return list;
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Failed to load video library.");
+      const msg = formatUiError(err, "Failed to load video library.");
+      if (msg) setErrorMsg(msg);
       return [];
     } finally {
       setLoadingLibrary(false);
@@ -164,7 +165,8 @@ export default function VideoDubbingStudioPage() {
         setBgVolume(typeof st.bg_volume === "number" ? st.bg_volume : 0.12);
         if (st.state === "running") startPolling(proj.id);
       } catch (err) {
-        setErrorMsg(err instanceof ApiError ? err.message : "Failed to open video project.");
+        const msg = formatUiError(err, "Failed to open video project.");
+        if (msg) setErrorMsg(msg);
       }
     },
     [startPolling]
@@ -199,7 +201,8 @@ export default function VideoDubbingStudioPage() {
       .catch((err) => {
         if (!active) return;
         setLoadingLibrary(false);
-        setErrorMsg(err instanceof ApiError ? err.message : "Failed to load video library.");
+        const msg = formatUiError(err, "Failed to load video library.");
+        if (msg) setErrorMsg(msg);
       });
     return () => {
       active = false;
@@ -248,7 +251,8 @@ export default function VideoDubbingStudioPage() {
       await loadLibrary();
       await openProject(created);
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Video upload failed.");
+      const msg = formatUiError(err, "Video upload failed.");
+      if (msg) setErrorMsg(msg);
     } finally {
       setUploading(false);
     }
@@ -265,7 +269,8 @@ export default function VideoDubbingStudioPage() {
       }
       await loadLibrary();
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Delete failed.");
+      const msg = formatUiError(err, "Delete failed.");
+      if (msg) setErrorMsg(msg);
     }
   }
 
@@ -309,7 +314,8 @@ export default function VideoDubbingStudioPage() {
       stopPolling();
       router.push("/library");
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Could not start video dubbing.");
+      const msg = formatUiError(err, "Could not start video dubbing.");
+      if (msg) setErrorMsg(msg);
     }
   }
 
@@ -483,18 +489,37 @@ export default function VideoDubbingStudioPage() {
 
               <div>
                 <label className="block text-[10px] font-mono text-slate-400 mb-1">Execution Engine</label>
-                <div className="border border-amber-500/40 bg-amber-500/5 rounded-lg p-3 space-y-2">
-                  <div className="flex items-center justify-between text-xs">
-                    <span className="font-mono font-semibold text-amber-200">Colab GPU (IndexTTS-2.5)</span>
-                    <span className="text-[10px] font-mono text-slate-400">Zero-Shot Voice Cloning</span>
+                <div
+                  className={`rounded-lg p-2.5 space-y-2 border transition ${
+                    voiceCloningReady
+                      ? "border-emerald-500/40 bg-emerald-500/10"
+                      : "border-red-500/40 bg-red-500/10"
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span
+                      className={`font-mono font-semibold ${
+                        voiceCloningReady ? "text-emerald-300" : "text-red-300"
+                      }`}
+                    >
+                      Colab GPU (IndexTTS-2.5)
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+                        voiceCloningReady
+                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                          : "border-red-500/40 bg-red-500/15 text-red-300"
+                      }`}
+                    >
+                      {voiceCloningReady ? "Connected" : "Disconnected"}
+                    </span>
                   </div>
                   {!voiceCloningReady && (
-                    <p className="text-[11px] text-amber-300">
-                      Colab GPU not linked yet.{" "}
-                      <Link href="/settings" className="underline">
-                        Paste your Cloud GPU Connection URL in Settings
+                    <p className="text-[11px] text-red-200 leading-snug">
+                      Colab GPU not linked.{" "}
+                      <Link href="/settings" className="underline font-medium">
+                        Connect in Settings
                       </Link>
-                      .
                     </p>
                   )}
                   <ColabSetupActions />
@@ -619,7 +644,7 @@ export default function VideoDubbingStudioPage() {
 
               <div className="space-y-2">
                 <label className="flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
-                  <span>Burn-in Hardcoded Subtitles (MP4, max 2 lines)</span>
+                  <span>Subtitles</span>
                   <input
                     type="checkbox"
                     disabled={isRunning}
@@ -765,7 +790,8 @@ export default function VideoDubbingStudioPage() {
                           const out = await api.transcribeVideoNova3(activeProject.id, true, transcribeLang);
                           setTranscriptOut(out);
                         } catch (err) {
-                          setErrorMsg(err instanceof ApiError ? err.message : "Transcription failed.");
+                          const msg = formatUiError(err, "Transcription failed.");
+                          if (msg) setErrorMsg(msg);
                         } finally {
                           setTranscribing(false);
                         }

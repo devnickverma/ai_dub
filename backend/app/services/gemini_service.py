@@ -676,9 +676,9 @@ async def prepare_page_narration(
     }
     detail_ctx = (
         f"{detail_map.get(detail_level, detail_map['moderate'])}\n"
-        "VOICE & FLOW: Write like a calm, natural human narrator speaking out loud—use natural contractions ('it's', 'we're', 'don't', 'that's'), "
-        "warm conversational openers or gentle transitions where appropriate ('Now,', 'You know,', 'Look closely here,', 'And then,'—used lightly, never overdone), "
-        "and varied sentence length. Insert 1-3 {pause:{duration_ms:N}} markers MAX per page, placed ONLY at major sentence or scene transitions (never mid-sentence or right after a comma).\n"
+        "VOICE & FLOW: Write like a calm, natural human narrator speaking out loud—use natural contractions ('it's', 'we're', 'don't', 'that's') and varied sentence length. "
+        "NEVER start pages with repetitive filler openers ('Now,', 'You know,', 'Look closely here,', 'Now, stepping into...'). Jump straight into the scene or concept. "
+        "Insert 1-3 {pause:{duration_ms:N}} markers MAX per page, placed ONLY at major sentence or scene transitions (never mid-sentence or right after a comma).\n"
         if eff_type != "exact_verbatim"
         else ""
     )
@@ -690,7 +690,7 @@ async def prepare_page_narration(
     if has_user_instruction:
         skip_rule = "If the user instruction asks to skip unnecessary info and move on, output a brief 1-line natural bridge instead of SKIP_PAGE."
     elif allow_auto_skip:
-        skip_rule = "If this page is purely copyright/legal fine print, publisher addresses, ISBN/barcode, blank art, or pure credit/bibliography dump, reply with exactly: SKIP_PAGE"
+        skip_rule = "If this page is purely copyright/legal fine print, publisher addresses, ISBN/barcode, blank art, or pure title/credit/bibliography dump, reply with exactly: SKIP_PAGE"
     else:
         skip_rule = "NEVER reply SKIP_PAGE. Narrate every page cleanly—including abstracts, tables, charts, diagrams, conclusions, and references—using the visible text or visual layout."
 
@@ -707,7 +707,7 @@ async def prepare_page_narration(
             "  1) Visual action (movement, posture, framing, body language)\n"
             "  2) Emotion & expressions (wide eyes, trembling hands, clenched jaw, tears, shock, determination)\n"
             "  3) Setting, mood & SFX (weather, shadows, impact lines, dramatic sound effects)\n"
-            "  4) Dialogue voiced inside the flow with matching dramatic tone.\n"
+            "  4) Role-tagged dialogue & inner thought: explicitly separate narrator framing from character speech or thought (e.g., \"Narrator: ...\", \"Tanjiro thinks: ...\", \"Tanjiro says: ...\", or natural \"Tanjiro thinks, ...\"), and insert a {pause:{duration_ms:700}} beat between major dialogue or scene transitions.\n"
             f"{grounding_rule}"
             f"- {cover_rule}For author notes/TOC/bonus sketch pages: 1 crisp sentence max.\n"
             f"- {skip_rule}\n"

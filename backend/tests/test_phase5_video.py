@@ -168,6 +168,7 @@ def test_video_dubbing_lifecycle_and_worker_notebook(vid_ctx, tmp_path, monkeypa
 
     from app.api import integrations as integrations_api
     monkeypatch.setattr(integrations_api, "validate_worker_url", lambda u: u.rstrip("/"))
+    monkeypatch.setattr(colab_worker_service, "validate_worker_url", lambda u: u.rstrip("/"))
     client.post("/api/auth/register", json={"username": "vid_u", "email": "vid@gmail.com", "password": "password123"})
     r_integ = client.put(
         "/api/integrations",
@@ -636,7 +637,7 @@ def test_milestone2_duration_lock_age_gender_casting_and_ref_cap(tmp_path, monke
     assert casted["Speaker 0"]["archetype"] == "energetic young girl"
     assert casted["Speaker 3"]["age_group"] == "elder"
 
-    # 3. Reference clip slicer caps duration at <= 5.0s
+    # 3. Pooled reference clip slicer caps duration at <= 10.0s
     from pathlib import Path as _P
     src_wav = tmp_path / "vocals_44k.wav"
     src_wav.write_bytes(_make_wav(12.0, 44100))
@@ -646,7 +647,7 @@ def test_milestone2_duration_lock_age_gender_casting_and_ref_cap(tmp_path, monke
     )
     assert 0 in refs and refs[0].is_file()
     ref_dur = video_service.probe_media_duration(refs[0])
-    assert ref_dur is not None and 3.4 <= ref_dur <= 5.1
+    assert ref_dur is not None and 3.4 <= ref_dur <= 10.0
 
 
 def test_milestone3_short_line_retention_and_qa_verifier(tmp_path):
@@ -823,5 +824,210 @@ def test_automatic_sidechain_ducking_and_timing_sync(tmp_path):
     assert final_mp4.is_file() and out_dur > 1.0
     assert "fitted_start_sec" in seg_items[0] and "fitted_end_sec" in seg_items[0]
     assert sub_ass.is_file() and "Hello synced world." in sub_ass.read_text(encoding="utf-8")
+
+
+def test_distinct_speaker_refs_word_timing_silent_gap_and_stem_cache(tmp_path, monkeypatch):
+    import importlib.util
+    from pathlib import Path
+    from app.api import video as video_api
+
+    # 1. Distinct per-speaker fallback reference selection in colab-worker/worker_server.py
+    worker_path = Path(__file__).resolve().parents[2] / "colab-worker" / "worker_server.py"
+    spec = importlib.util.spec_from_file_location("colab_worker_refs_mod", str(worker_path))
+    assert spec is not None and spec.loader is not None
+    wmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(wmod)
+
+    ex_dir = tmp_path / "examples"
+    ex_dir.mkdir()
+    for n in range(1, 5):
+        (ex_dir / f"voice_0{n}.wav").write_bytes(_make_wav(1.0, 24000))
+
+    r0 = wmod._select_distinct_fallback_ref("male", 0, ex_dir / "voice_01.wav")
+    r1 = wmod._select_distinct_fallback_ref("female", 1, ex_dir / "voice_01.wav")
+    r2 = wmod._select_distinct_fallback_ref("male", 1, ex_dir / "voice_01.wav")
+    assert r0.name != r1.name and r0.name != r2.name
+
+    # 2. Word-level boundary trimming + >= 0.35s pause splitting in parse_deepgram_utterances
+    dg_payload = {
+        "results": {
+            "channels": [{"detected_language": "en", "alternatives": [{"words": []}]}],
+            "utterances": [
+                {
+                    "start": 0.0,
+                    "end": 5.0,
+                    "speaker": 0,
+                    "transcript": "First clause. Second clause.",
+                    "words": [
+                        {"word": "First", "start": 0.6, "end": 0.9, "speaker": 0},
+                        {"word": "clause.", "start": 0.95, "end": 1.3, "speaker": 0},
+                        {"word": "Second", "start": 2.1, "end": 2.4, "speaker": 0},
+                        {"word": "clause.", "start": 2.45, "end": 2.9, "speaker": 0},
+                    ],
+                }
+            ],
+        }
+    }
+    segs = dubbing_service.parse_deepgram_utterances(dg_payload)
+    assert len(segs) == 2
+    assert segs[0]["start"] == 0.6 and segs[0]["end"] == 1.3
+    assert segs[1]["start"] == 2.1 and segs[1]["end"] == 2.9
+
+    # 3. Silent gap_rescue skip (all-zero WAV triggers zero extra STT calls)
+    silent_wav = tmp_path / "silent.wav"
+    with wave.open(str(silent_wav), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(16000)
+        wf.writeframes(b"\x00\x00" * (16000 * 6))
+
+    stt_calls = []
+
+    async def fake_nova(*args, **kwargs):
+        stt_calls.append(1)
+        return {"results": {"utterances": []}}
+
+    monkeypatch.setattr(dubbing_service, "_call_deepgram_nova3", fake_nova)
+    asyncio.run(dubbing_service._rescue_active_gaps("dg_key", silent_wav.read_bytes(), [], "en"))
+    assert len(stt_calls) == 0
+
+    # 4. Stem cache path deterministic by (sha256, separator_model)
+    c1 = video_api._stem_cache_dir("abc123", "UVR-MDX-NET-Inst_HQ_3")
+    c2 = video_api._stem_cache_dir("abc123", "UVR-MDX-NET-Inst_HQ_3")
+    assert c1 == c2 and "_stem_cache" in str(c1)
+
+
+def _make_freq_wav(freqs_with_dur: list[tuple[float, float]], sr: int = 16000) -> bytes:
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sr)
+        frames: list[bytes] = []
+        for hz, dur in freqs_with_dur:
+            n = int(dur * sr)
+            frames.append(b"".join(struct.pack("<h", int(6000 * math.sin(2 * math.pi * hz * i / sr))) for i in range(n)))
+        wf.writeframes(b"".join(frames))
+    return buf.getvalue()
+
+
+def test_speaker_splitting_cast_bank_and_short_cue_retention(tmp_path):
+    # 1. Over-merged Speaker 0 with bimodal F0 (110 Hz vs 240 Hz) splits into 2 speaker slots
+    wav_p = tmp_path / "bimodal.wav"
+    wav_p.write_bytes(_make_freq_wav([(110.0, 1.0)] * 3 + [(240.0, 1.0)] * 3, sr=16000))
+    utts = [
+        {"index": i, "start": float(i), "end": float(i) + 0.9, "speaker": 0, "speaker_label": "Speaker 0", "source_text": f"Line {i}"}
+        for i in range(6)
+    ]
+    refined = dubbing_service.refine_and_split_speakers(wav_p, utts)
+    assert len({u["speaker_label"] for u in refined}) == 2
+    assert all(u.get("speaker_slot", "").startswith("slot_") for u in refined)
+
+    # 2. Locked cast voice bank assigns distinct seed_voice_id and cast_role per slot
+    profs = {
+        "Speaker 0": {"speaker_label": "Speaker 0", "median_f0_hz": 110.0, "inferred_gender": "male", "age_group": "adult"},
+        "Speaker 1": {"speaker_label": "Speaker 1", "median_f0_hz": 240.0, "inferred_gender": "female", "age_group": "teen"},
+    }
+    bank = dubbing_service.build_locked_cast_voice_bank(profs, refined)
+    assert bank["Speaker 0"]["seed_voice_id"] != bank["Speaker 1"]["seed_voice_id"]
+    assert bank["Speaker 0"]["cast_role"] == "protagonist"
+
+    # 3. Short intense cue ("I... win!") is never merged into adjacent turn
+    raw_segs = [
+        {"start": 0.0, "end": 1.2, "speaker": 0, "speaker_label": "Speaker 0", "source_text": "Watch closely.", "detected_languages": ["en"]},
+        {"start": 1.25, "end": 1.55, "speaker": 0, "speaker_label": "Speaker 0", "source_text": "I... win!", "detected_languages": ["en"]},
+    ]
+    post = dubbing_service._postprocess_segments(raw_segs)
+    assert len(post) == 2
+    assert post[1]["source_text"] == "I... win!"
+    assert post[1]["short_intense_cue"] is True
+
+
+def test_round_trip_audit_report_schema_and_hook(tmp_path):
+    from app.services import dubbing_audit_service
+
+    fake_mp4 = tmp_path / "dubbed.mp4"
+    fake_mp4.write_bytes(b"fake")
+    utts = [
+        {"index": 0, "start": 0.0, "end": 1.5, "speaker": 0, "speaker_label": "Speaker 0", "source_text": "Katsu!"},
+        {"index": 1, "start": 2.0, "end": 3.0, "speaker": 1, "speaker_label": "Speaker 1", "source_text": "Nani?"},
+    ]
+    adapted = ["I win!", "What?"]
+    tel = {
+        "0": {"cast_role": "protagonist", "ref_source": "source_vocal", "ref_hash": "aaa111", "dub_dur_sec": 1.45, "dub_rms_db_after": -18.0},
+        "1": {"cast_role": "subordinate", "ref_source": "deepgram_seed:aura-2-thalia-en", "ref_hash": "bbb222", "dub_dur_sec": 0.0, "missing_cue_flag": True},
+    }
+
+    async def mock_stt(_path):
+        return [{"start": 0.05, "end": 1.4, "source_text": "I win!"}]
+
+    report = asyncio.run(
+        dubbing_audit_service.run_post_dub_verification_hook(
+            fake_mp4, utts, adapted, tel, stt_fn=mock_stt
+        )
+    )
+    assert report["total_segments"] == 2
+    assert report["summary"]["ok"] == 1
+    assert report["summary"]["missing_cue"] == 1
+    row0 = report["rows"][0]
+    for key in (
+        "segment_index",
+        "start_sec",
+        "end_sec",
+        "speaker_label",
+        "cast_role",
+        "ref_source",
+        "ref_hash",
+        "ja_source_text",
+        "en_adapted_text",
+        "en_redub_asr_text",
+        "timestamp_delta_sec",
+        "duration_delta_sec",
+        "wer_or_similarity",
+        "status",
+    ):
+        assert key in row0
+    assert "Dubbing Round-Trip Audit" in dubbing_audit_service.render_audit_markdown(report)
+    assert "ja_source_text,en_adapted_text" in dubbing_audit_service.render_audit_csv(report)
+
+
+def test_iterative_multi_way_speaker_split_and_real_mp4_asr_hook(tmp_path, monkeypatch):
+    from app.services import dubbing_audit_service
+
+    # 1. Iterative splitting separates 4 distinct F0 bands (95, 145, 205, 275 Hz) from 1 merged cluster
+    wav_p = tmp_path / "quad_modal.wav"
+    wav_p.write_bytes(
+        _make_freq_wav([(95.0, 0.8)] * 2 + [(145.0, 0.8)] * 2 + [(205.0, 0.8)] * 2 + [(275.0, 0.8)] * 2, sr=16000)
+    )
+    utts = [
+        {"index": i, "start": i * 0.8, "end": (i + 1) * 0.8 - 0.05, "speaker": 0, "speaker_label": "Speaker 0", "source_text": f"Turn {i}"}
+        for i in range(8)
+    ]
+    refined = dubbing_service.refine_and_split_speakers(wav_p, utts, max_speakers=8)
+    assert len({u["speaker_label"] for u in refined}) >= 4
+
+    # 2. Post-dub verification hook extracts 16k WAV from real MP4 and populates en_redub_asr_text
+    mp4_p = tmp_path / "real_sample.mp4"
+    mp4_p.write_bytes(_make_test_mp4(tmp_path))
+
+    async def fake_transcribe(api_key, audio_bytes, language="en"):
+        assert len(audio_bytes) > 1000
+        return [{"start": 0.05, "end": 1.4, "source_text": "I win!"}]
+
+    monkeypatch.setattr(dubbing_service, "transcribe_deepgram_nova3", fake_transcribe)
+    report = asyncio.run(
+        dubbing_audit_service.run_post_dub_verification_hook(
+            mp4_p,
+            [{"index": 0, "start": 0.0, "end": 1.5, "speaker": 0, "speaker_label": "Speaker 0", "source_text": "Katsu!"}],
+            ["I win!"],
+            {"0": {"cast_role": "protagonist", "ref_source": "source_vocal", "ref_hash": "abc", "dub_dur_sec": 1.45, "dub_rms_db_after": -18.0}},
+            deepgram_key="dg_fake",
+        )
+    )
+    assert report["rows"][0]["en_redub_asr_text"] == "I win!"
+    assert report["rows"][0]["wer_or_similarity"] == 1.0
+    assert report["rows"][0]["status"] == "ok"
+
+
 
 

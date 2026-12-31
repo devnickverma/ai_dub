@@ -1,7 +1,12 @@
 """Phase 5 Video Dubbing Studio API routes (4-stage parallel pipeline + Range streaming)."""
 
 import asyncio
+import hashlib
 import json
+import re
+import shutil
+import subprocess
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -231,6 +236,22 @@ def _build_status_out(db: Session, user: User, project: Project) -> VideoJobStat
     )
 
 
+def _sha256_file_short(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()[:16]
+
+
+def _stem_cache_dir(video_sha256: str, sep_model: str) -> Path:
+    safe_model = sep_model.replace("/", "_").replace(".", "_")
+    return Path(storage_service.settings.STORAGE_DIR).resolve() / "_stem_cache" / f"{video_sha256}_{safe_model}"
+
+
 async def _run_video_dub_job(
     app_overrides: dict[Any, Any],
     user_id: str,
@@ -290,49 +311,76 @@ async def _run_video_dub_job(
             and no_vocals_44k_wav.is_file()
             and no_vocals_44k_wav.stat().st_size > 1024
         )
+        use_fast_sep = fast_separation if fast_separation is not None else (tts_engine == "cloud_deepgram")
+        sep_model_key = "fast_duck" if use_fast_sep else "UVR-MDX-NET-Inst_HQ_3"
+        t_sep_start = time.perf_counter()
         if not stems_ready or force_regenerate or trimmed_mode:
-            await asyncio.to_thread(separation_service.extract_44k_stereo_audio, source_video, source_44k_wav)
-            if queue_entry:
-                queue_entry.check_cancelled()
-                job_queue.update_progress(project_id, 10, "Separating vocals & background...")
-
-            use_fast_sep = fast_separation if fast_separation is not None else (tts_engine == "cloud_deepgram")
-            if use_fast_sep:
-                await asyncio.to_thread(
-                    separation_service.fast_extract_vocal_and_ducked_bgm,
-                    source_44k_wav,
-                    vocals_44k_wav,
-                    no_vocals_44k_wav,
-                )
+            vid_hash = await asyncio.to_thread(_sha256_file_short, source_video)
+            cache_dir = _stem_cache_dir(vid_hash, sep_model_key)
+            cached_voc = cache_dir / "vocals.wav"
+            cached_bg = cache_dir / "no_vocals.wav"
+            if (
+                not force_regenerate
+                and cached_voc.is_file()
+                and cached_voc.stat().st_size > 1024
+                and cached_bg.is_file()
+                and cached_bg.stat().st_size > 1024
+            ):
+                vocals_44k_wav.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(cached_voc, vocals_44k_wav)
+                shutil.copy2(cached_bg, no_vocals_44k_wav)
+                print(f"[DUB_TIMING] stem_cache=HIT model={sep_model_key} sha={vid_hash}", flush=True)
             else:
-                sep_stop = asyncio.Event()
-                est_sep_sec = max(15.0, float(meta.get("duration_sec") or 60.0) * 1.4)
+                await asyncio.to_thread(separation_service.extract_44k_stereo_audio, source_video, source_44k_wav)
+                if queue_entry:
+                    queue_entry.check_cancelled()
+                    job_queue.update_progress(project_id, 10, "Separating vocals & background...")
 
-                async def _sep_ticker() -> None:
-                    import time as _t
-                    t0 = _t.time()
-                    while not sep_stop.is_set():
-                        if queue_entry and queue_entry.cancel_event.is_set():
-                            break
-                        frac = min(0.95, (_t.time() - t0) / est_sep_sec)
-                        pct = 10 + int(frac * 24)
-                        state["percent"] = pct
-                        if queue_entry:
-                            job_queue.update_progress(project_id, pct, "Separating vocals & background...")
-                        await asyncio.sleep(2.0)
-
-                ticker_task = asyncio.create_task(_sep_ticker())
-                try:
+                if use_fast_sep:
                     await asyncio.to_thread(
-                        separation_service.separate_vocals_and_bgm,
+                        separation_service.fast_extract_vocal_and_ducked_bgm,
                         source_44k_wav,
                         vocals_44k_wav,
                         no_vocals_44k_wav,
                     )
-                finally:
-                    sep_stop.set()
-                    ticker_task.cancel()
-                    await asyncio.gather(ticker_task, return_exceptions=True)
+                else:
+                    sep_stop = asyncio.Event()
+                    est_sep_sec = max(15.0, float(meta.get("duration_sec") or 60.0) * 1.4)
+
+                    async def _sep_ticker() -> None:
+                        import time as _t
+                        t0 = _t.time()
+                        while not sep_stop.is_set():
+                            if queue_entry and queue_entry.cancel_event.is_set():
+                                break
+                            frac = min(0.95, (_t.time() - t0) / est_sep_sec)
+                            pct = 10 + int(frac * 24)
+                            state["percent"] = pct
+                            if queue_entry:
+                                job_queue.update_progress(project_id, pct, "Separating vocals & background...")
+                            await asyncio.sleep(2.0)
+
+                    ticker_task = asyncio.create_task(_sep_ticker())
+                    try:
+                        await asyncio.to_thread(
+                            separation_service.separate_vocals_and_bgm,
+                            source_44k_wav,
+                            vocals_44k_wav,
+                            no_vocals_44k_wav,
+                        )
+                    finally:
+                        sep_stop.set()
+                        ticker_task.cancel()
+                        await asyncio.gather(ticker_task, return_exceptions=True)
+
+                if vocals_44k_wav.is_file() and no_vocals_44k_wav.is_file():
+                    cache_dir.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(vocals_44k_wav, cached_voc)
+                    shutil.copy2(no_vocals_44k_wav, cached_bg)
+                print(
+                    f"[DUB_TIMING] stem_sep={time.perf_counter() - t_sep_start:.2f}s model={sep_model_key} sha={vid_hash}",
+                    flush=True,
+                )
 
         if queue_entry:
             queue_entry.check_cancelled()
@@ -410,6 +458,11 @@ async def _run_video_dub_job(
             stt_wav,
             utterances,
         )
+        utterances = await asyncio.to_thread(
+            dubbing_service.refine_and_split_speakers,
+            stt_wav,
+            utterances,
+        )
 
         # Estimate per-speaker F0 pitch from isolated 16k vocals & measure exact per-segment dB
         speaker_profiles = await asyncio.to_thread(
@@ -431,12 +484,12 @@ async def _run_video_dub_job(
             lambda spk_idx: storage_service.get_speaker_ref_path(user_id, project_id, spk_idx),
         )
         speaker_map: dict[str, str] = {}
-        if tts_engine == "colab_indextts":
-            for lbl, prof in speaker_profiles.items():
+        for lbl, prof in speaker_profiles.items():
+            prof["seed_voice_id"] = prof.get("voice_id") or "aura-2-apollo-en"
+            if tts_engine == "colab_indextts":
                 speaker_map[lbl] = "indextts-cloned"
                 prof["voice_id"] = "indextts-cloned"
-        else:
-            for lbl, prof in speaker_profiles.items():
+            else:
                 speaker_map[lbl] = prof["voice_id"]
         state["speaker_map"] = speaker_map
         state["speaker_profiles"] = speaker_profiles
@@ -451,16 +504,25 @@ async def _run_video_dub_job(
             job_queue.update_progress(project_id, 46, state["stage"])
             queue_entry.check_cancelled()
 
-        if tts_engine == "cloud_deepgram":
+        if gemini_key:
             speaker_profiles = await dubbing_service.confirm_speaker_genders_with_gemini(
                 api_key=gemini_key,
                 profiles=speaker_profiles,
                 segments=utterances,
             )
-            for lbl, prof in speaker_profiles.items():
-                speaker_map[lbl] = prof["voice_id"]
-            state["speaker_map"] = speaker_map
-            state["speaker_profiles"] = speaker_profiles
+        cast_voice_bank = dubbing_service.build_locked_cast_voice_bank(
+            speaker_profiles,
+            utterances,
+            speaker_refs=speaker_refs,
+        )
+        for lbl, prof in speaker_profiles.items():
+            if tts_engine == "colab_indextts":
+                speaker_map[lbl] = "indextts-cloned"
+                prof["voice_id"] = "indextts-cloned"
+            else:
+                speaker_map[lbl] = prof["seed_voice_id"]
+        state["speaker_map"] = speaker_map
+        state["speaker_profiles"] = speaker_profiles
 
         BATCH_SIZE = 20
         adapted_lines: list[str] = [""] * total
@@ -497,30 +559,297 @@ async def _run_video_dub_job(
         if queue_entry:
             job_queue.update_progress(project_id, 60, "Generating voices...")
             queue_entry.check_cancelled()
-        sem_s3 = asyncio.Semaphore(1 if effective_tts_engine == "colab_indextts" else 3)
+
+        speaker_ref_hashes: dict[int, Optional[str]] = {}
+        speaker_ref_sources: dict[int, str] = {}
+        char_assignments: dict[int, dict[str, Any]] = {}
+        char_ref_hashes: dict[str, Optional[str]] = {}
+        char_ref_paths: dict[str, Path] = {}
+        use_voice_registry = bool(getattr(storage_service.settings, "USE_VOICE_REGISTRY", True))
+        use_dg_seed_audio = bool(getattr(storage_service.settings, "USE_DEEPGRAM_SEED_AUDIO", False))
+        registry = None
+
+        if effective_tts_engine == "colab_indextts" and use_voice_registry:
+            from app.services.voice_registry_service import VoiceRegistryService
+
+            registry_db_path = Path(storage_service.settings.STORAGE_DIR).resolve() / "voice_registry.db"
+            registry = VoiceRegistryService(registry_db_path)
+            dg_ref_cache_dir = Path(storage_service.settings.STORAGE_DIR).resolve() / "_dg_ref_cache"
+            try:
+                voc_samples, voc_sr = await asyncio.to_thread(dubbing_service._read_wav_mono_float, vocals_44k_wav)
+            except Exception:
+                voc_samples, voc_sr = None, 44100
+
+            prev_char_id: Optional[str] = None
+            for i, utt in enumerate(utterances):
+                st_s = float(utt["start"])
+                en_s = float(utt["end"])
+                dur_s = max(0.05, en_s - st_s)
+                prof = speaker_profiles.get(utt["speaker_label"], {})
+                f0 = float(prof.get("median_f0_hz") or 145.0)
+                g_hint = str(prof.get("inferred_gender") or "male")
+                ag_hint = str(prof.get("age_group") or "adult")
+                if ag_hint == "child":
+                    demo_bucket = "kid"
+                elif ag_hint == "elder":
+                    demo_bucket = "old_lady" if g_hint == "female" else "old_man"
+                else:
+                    demo_bucket = "female" if g_hint == "female" else "male"
+
+                emb = None
+                cue_rms = float(orig_rms_dbs[i]) if i < len(orig_rms_dbs) else -24.0
+                cue_snr = 12.0
+                if voc_samples is not None and voc_samples.size > 0:
+                    i0 = max(0, int(st_s * voc_sr))
+                    i1 = min(len(voc_samples), int(en_s * voc_sr))
+                    sl = voc_samples[i0:i1]
+                    if sl.size > 256:
+                        emb = registry.engine.extract_embedding_from_samples(sl, voc_sr)
+                        cue_snr = dubbing_service._estimate_wav_snr_db(sl, voc_sr)
+
+                gemini_hint: Optional[dict[str, Any]] = None
+                cast_role = str(prof.get("cast_role") or "subordinate")
+                if gemini_key and dur_s >= 0.8 and i in (0, len(utterances) // 2):
+                    demo_res = await dubbing_service.inspect_cue_demographics_with_frames(
+                        api_key=gemini_key,
+                        source_video=source_video,
+                        start_sec=st_s,
+                        end_sec=en_s,
+                        source_text=utt.get("source_text", ""),
+                        fallback_gender=g_hint,
+                    )
+                    demo_bucket = demo_res.get("demographic_bucket", demo_bucket)
+                    cast_role = demo_res.get("cast_role", cast_role)
+                    gemini_hint = demo_res
+
+                emo_dir = dubbing_service.classify_cue_emotion(
+                    utt.get("source_text", ""),
+                    adapted_lines[i],
+                    rms_db=cue_rms,
+                    clip_ref_db=clip_ref_db,
+                    f0_hz=float(prof.get("median_f0_hz") or 160.0),
+                    duration_sec=dur_s,
+                    gemini_hint=gemini_hint,
+                )
+                emo_label = emo_dir["emotion_label"]
+                emo_intensity = emo_dir["emo_alpha"]
+
+                assigned = registry.match_or_enroll_cue(
+                    project_id=project_id,
+                    segment_index=i,
+                    start_sec=st_s,
+                    end_sec=en_s,
+                    source_text=utt.get("source_text", ""),
+                    adapted_text=adapted_lines[i],
+                    embedding=emb,
+                    demographic_bucket=demo_bucket,
+                    cast_role=cast_role,
+                    emotion_label=emo_label,
+                    rms_db=cue_rms,
+                    snr_db=cue_snr,
+                    adjacent_character_id=prev_char_id,
+                    default_emo_alpha=emo_intensity,
+                )
+                assigned["emotion_label"] = emo_label
+                assigned["emotion_intensity"] = emo_dir["emotion_intensity"]
+                assigned["emo_text"] = emo_dir["emo_text"]
+                assigned["emo_alpha"] = emo_intensity
+                assigned["emo_source"] = "neutral_fallback" if emo_label == "neutral" else "text_only"
+                char_assignments[i] = assigned
+                prev_char_id = assigned["character_id"]
+
+                cid = assigned["character_id"]
+                seed_vid = assigned["deepgram_seed_voice_id"]
+                spk_idx = int(utt["speaker"])
+                g_str = "female" if assigned["demographic_bucket"] in ("female", "old_lady", "kid") else "male"
+                if cid not in char_ref_hashes:
+                    src_ref_path = speaker_refs.get(spk_idx)
+                    if use_dg_seed_audio and deepgram_key:
+                        dg_ref = await dubbing_service.get_or_create_deepgram_seed_ref(
+                            api_key=deepgram_key,
+                            voice_id=seed_vid,
+                            cache_dir=dg_ref_cache_dir,
+                        )
+                        if dg_ref and dg_ref.is_file():
+                            char_ref_paths[cid] = dg_ref
+                            rhash = await colab_worker_service.upload_reference_wav(
+                                worker_url=worker_url or "",
+                                worker_token=worker_token or "",
+                                speaker_wav_bytes=dg_ref.read_bytes(),
+                            )
+                            char_ref_hashes[cid] = rhash
+                            if rhash:
+                                registry.update_character_ref_hash(project_id, cid, rhash)
+                            speaker_ref_sources[spk_idx] = f"deepgram_seed:{seed_vid}"
+                        else:
+                            char_ref_hashes[cid] = None
+                    elif src_ref_path and src_ref_path.is_file():
+                        char_ref_paths[cid] = src_ref_path
+                        rhash = await colab_worker_service.upload_reference_wav(
+                            worker_url=worker_url or "",
+                            worker_token=worker_token or "",
+                            speaker_wav_bytes=src_ref_path.read_bytes(),
+                        )
+                        char_ref_hashes[cid] = rhash
+                        if rhash:
+                            registry.update_character_ref_hash(project_id, cid, rhash)
+                        speaker_ref_sources[spk_idx] = "source_vocal"
+                    else:
+                        char_ref_hashes[cid] = None
+                        speaker_ref_sources[spk_idx] = f"colab_fallback_pool:{g_str}:{spk_idx}"
+                speaker_ref_hashes[spk_idx] = char_ref_hashes.get(cid)
+                if spk_idx not in speaker_ref_sources:
+                    speaker_ref_sources[spk_idx] = f"colab_fallback_pool:{g_str}:{spk_idx}"
+        elif effective_tts_engine == "colab_indextts":
+            dg_ref_cache_dir = Path(storage_service.settings.STORAGE_DIR).resolve() / "_dg_ref_cache"
+            spk_meta_by_idx: dict[int, tuple[str, str]] = {}
+            for utt in utterances:
+                s_idx = int(utt["speaker"])
+                if s_idx not in spk_meta_by_idx:
+                    prof = speaker_profiles.get(utt["speaker_label"], {})
+                    spk_meta_by_idx[s_idx] = (
+                        str(prof.get("inferred_gender") or "unknown"),
+                        str(prof.get("seed_voice_id") or "aura-2-apollo-en"),
+                    )
+            for s_idx, (s_gender, seed_vid) in sorted(spk_meta_by_idx.items()):
+                ref_path = speaker_refs.get(s_idx)
+                ref_src = "source_vocal" if (ref_path and ref_path.is_file()) else ""
+                if not ref_src and use_dg_seed_audio and deepgram_key:
+                    dg_ref = await dubbing_service.get_or_create_deepgram_seed_ref(
+                        api_key=deepgram_key,
+                        voice_id=seed_vid,
+                        cache_dir=dg_ref_cache_dir,
+                    )
+                    if dg_ref and dg_ref.is_file():
+                        speaker_refs[s_idx] = dg_ref
+                        ref_path = dg_ref
+                        ref_src = f"deepgram_seed:{seed_vid}"
+                if ref_path and ref_path.is_file():
+                    speaker_ref_hashes[s_idx] = await colab_worker_service.upload_reference_wav(
+                        worker_url=worker_url or "",
+                        worker_token=worker_token or "",
+                        speaker_wav_bytes=ref_path.read_bytes(),
+                    )
+                else:
+                    ref_src = f"colab_fallback_pool:{s_gender}:{s_idx}"
+                speaker_ref_sources[s_idx] = ref_src
+                print(
+                    f"[REF_ASSIGN] speaker={s_idx} gender={s_gender} source={ref_src} ref_hash={speaker_ref_hashes.get(s_idx) or 'pool'}",
+                    flush=True,
+                )
+
+        colab_parallel = {"sem": asyncio.Semaphore(2 if effective_tts_engine == "colab_indextts" else 3), "degraded": False}
+        serial_lock = asyncio.Lock()
         done_s3 = 0
+        t_tts_start = time.perf_counter()
         seg_wav_paths: list[Path] = [storage_service.get_dub_segment_audio_path(user_id, project_id, i) for i in range(total)]
+        line_diag: list[dict[str, Any]] = [
+            {"retries": 0, "fallback": None, "empty_skipped": False, "rms_db": None}
+            for _ in range(total)
+        ]
 
         if True:
             async def _synth_one(i: int, utt: dict[str, Any]) -> None:
                 nonlocal done_s3
                 if queue_entry:
                     queue_entry.check_cancelled()
-                async with sem_s3:
+                sem = serial_lock if colab_parallel["degraded"] else colab_parallel["sem"]
+                async with sem:
                     if queue_entry:
                         queue_entry.check_cancelled()
+                    t_line0 = time.perf_counter()
                     line = adapted_lines[i]
                     voice_id = speaker_map[utt["speaker_label"]]
+                    spk_idx = int(utt["speaker"])
+                    spk_prof = speaker_profiles.get(utt["speaker_label"], {})
+                    seed_voice_id = str(spk_prof.get("seed_voice_id") or "aura-2-apollo-en")
+                    wav_bytes = b""
                     if effective_tts_engine == "colab_indextts":
-                        ref_path = speaker_refs.get(int(utt["speaker"]))
-                        ref_bytes = ref_path.read_bytes() if ref_path and ref_path.is_file() else None
-                        wav_bytes, _ = await colab_worker_service.synthesize_indextts(
-                            worker_url=worker_url or "",
-                            worker_token=worker_token or "",
-                            text=line,
-                            lang=target_language,
-                            speaker_wav_bytes=ref_bytes,
-                        )
+                        cass = char_assignments.get(i)
+                        if cass:
+                            cid = cass["character_id"]
+                            spk_gender = "female" if cass["demographic_bucket"] in ("female", "old_lady", "kid") else "male"
+                            ref_hash = char_ref_hashes.get(cid)
+                            c_path = char_ref_paths.get(cid)
+                            ref_bytes = None if ref_hash else (c_path.read_bytes() if c_path and c_path.is_file() else None)
+                            seed_voice_id = cass["deepgram_seed_voice_id"]
+                            emo_alpha_val = max(0.25, min(0.70, float(cass.get("emo_alpha", 0.55))))
+                            emo_slice_path = work_dir / f"emo_{i:04d}.wav"
+                            emo_wav_bytes, emo_src = await asyncio.to_thread(
+                                dubbing_service.gate_emo_audio_slice,
+                                vocals_44k_wav,
+                                float(utt["start"]),
+                                float(utt["end"]),
+                                emo_slice_path,
+                            )
+                            if emo_src == "text_only" and cass.get("emotion_label") == "neutral":
+                                emo_src = "neutral_fallback"
+                            cass["emo_source"] = emo_src
+                            # Avoid triggering use_emo_text=True when worker has use_qwen_emo=False and no emo_audio is attached
+                            emo_text_val = (cass.get("emo_text") or cass.get("emotion_label")) if emo_wav_bytes is not None else None
+                        else:
+                            spk_gender = str(spk_prof.get("inferred_gender") or "")
+                            ref_hash = speaker_ref_hashes.get(spk_idx)
+                            ref_path = speaker_refs.get(spk_idx)
+                            ref_bytes = None if ref_hash else (ref_path.read_bytes() if ref_path and ref_path.is_file() else None)
+                            emo_alpha_val = 0.55
+                            emo_text_val = None
+                            emo_wav_bytes = None
+                        try:
+                            wav_bytes, _ = await colab_worker_service.synthesize_indextts(
+                                worker_url=worker_url or "",
+                                worker_token=worker_token or "",
+                                text=line,
+                                lang=target_language,
+                                speaker_wav_bytes=ref_bytes,
+                                speaker_ref_hash=ref_hash,
+                                speaker_gender=spk_gender,
+                                speaker_index=spk_idx,
+                                emo_alpha=emo_alpha_val,
+                                emo_audio_bytes=emo_wav_bytes,
+                                emo_text=emo_text_val,
+                            )
+                        except HTTPException as exc:
+                            if exc.status_code in (429, 502, 503, 504):
+                                colab_parallel["degraded"] = True
+                            raise
+                        ok, _, rms_db = dubbing_service.validate_tts_wav_non_empty(wav_bytes)
+                        if not ok:
+                            line_diag[i]["retries"] += 1
+                            retry_text = re.sub(r"\.{2,}", ", ", line).strip() or line
+                            try:
+                                wav_bytes, _ = await colab_worker_service.synthesize_indextts(
+                                    worker_url=worker_url or "",
+                                    worker_token=worker_token or "",
+                                    text=retry_text,
+                                    lang=target_language,
+                                    speaker_wav_bytes=ref_bytes,
+                                    speaker_ref_hash=ref_hash,
+                                    speaker_gender=spk_gender,
+                                    speaker_index=spk_idx,
+                                    emo_alpha=0.5,
+                                )
+                                ok, _, rms_db = dubbing_service.validate_tts_wav_non_empty(wav_bytes)
+                            except Exception:
+                                ok = False
+                        if not ok and deepgram_key:
+                            try:
+                                wav_bytes, _, _ = await deepgram_service.synthesize_deepgram_flux_detailed(
+                                    api_key=deepgram_key,
+                                    script=line,
+                                    voice_id=seed_voice_id,
+                                    speed=1.0,
+                                    expressivity=0,
+                                    page_number=i + 1,
+                                )
+                                ok, _, rms_db = dubbing_service.validate_tts_wav_non_empty(wav_bytes)
+                                if ok:
+                                    line_diag[i]["fallback"] = f"deepgram:{seed_voice_id}"
+                            except Exception:
+                                ok = False
+                        line_diag[i]["rms_db"] = round(rms_db, 2)
+                        if not ok:
+                            line_diag[i]["empty_skipped"] = True
                     else:
                         wav_bytes, _, _ = await deepgram_service.synthesize_deepgram_flux_detailed(
                             api_key=deepgram_key,
@@ -530,8 +859,17 @@ async def _run_video_dub_job(
                             expressivity=0,
                             page_number=i + 1,
                         )
-                    seg_wav_paths[i].write_bytes(wav_bytes)
+                        ok, _, rms_db = dubbing_service.validate_tts_wav_non_empty(wav_bytes)
+                        line_diag[i]["rms_db"] = round(rms_db, 2)
+                        if not ok:
+                            line_diag[i]["empty_skipped"] = True
+                    if not line_diag[i]["empty_skipped"]:
+                        seg_wav_paths[i].write_bytes(wav_bytes)
                     done_s3 += 1
+                    print(
+                        f"[DUB_TIMING] line={i + 1}/{total} speaker={utt['speaker_label']} elapsed={time.perf_counter() - t_line0:.2f}s empty_skip={line_diag[i]['empty_skipped']}",
+                        flush=True,
+                    )
                     pct = 60 + int((done_s3 / max(1, total)) * 28)
                     state["current_step"] = done_s3
                     state["percent"] = pct
@@ -550,6 +888,7 @@ async def _run_video_dub_job(
                         t.cancel()
                 await asyncio.gather(*tasks, return_exceptions=True)
                 raise
+            print(f"[DUB_TIMING] stage_tts_total={time.perf_counter() - t_tts_start:.2f}s lines={total}", flush=True)
         def _save_final_segments(sess: Session) -> None:
             _add_usage(
                 sess,
@@ -604,6 +943,7 @@ async def _run_video_dub_job(
             job_queue.update_progress(project_id, 89, "Finalizing video...")
             queue_entry.check_cancelled()
         final_out = storage_service.get_final_dubbed_video_path(user_id, project_id, must_exist=False)
+        active_indices = [i for i in range(total) if not line_diag[i]["empty_skipped"] and seg_wav_paths[i].is_file()]
         seg_items = [
             {
                 "wav_path": str(seg_wav_paths[i]),
@@ -612,7 +952,7 @@ async def _run_video_dub_job(
                 "text": adapted_lines[i],
                 "orig_rms_db": orig_rms_dbs[i] if i < len(orig_rms_dbs) else None,
             }
-            for i in range(total)
+            for i in active_indices
         ]
         sub_ass_path: Optional[Path] = None
         vtt_path = final_out.parent / "subtitles.vtt"
@@ -623,7 +963,7 @@ async def _run_video_dub_job(
                     "end_sec": utterances[i]["end"],
                     "text": adapted_lines[i],
                 }
-                for i in range(total)
+                for i in active_indices
             ]
             cues = subtitle_service.build_proportional_cues(sub_items, max_chars_per_line=40)
             if cues:
@@ -650,17 +990,56 @@ async def _run_video_dub_job(
             sub_ass_path,
         )
 
+        seg_item_by_idx = {idx_orig: item for idx_orig, item in zip(active_indices, seg_items)}
         seg_telemetry = {
             str(i): {
                 "detected_languages": utterances[i].get("detected_languages", []),
+                "speaker_slot": utterances[i].get("speaker_slot") or f"slot_{int(utterances[i]['speaker'])}",
+                "cast_role": speaker_profiles.get(utterances[i]["speaker_label"], {}).get("cast_role", "subordinate"),
                 "orig_rms_db": orig_rms_dbs[i] if i < len(orig_rms_dbs) else None,
-                "dub_rms_db_after": seg_items[i].get("dub_rms_db_after"),
-                "gain_db": seg_items[i].get("gain_db"),
-                "distance_eq": bool(seg_items[i].get("distance_eq", False)),
-                "atempo": seg_items[i].get("atempo", 1.0),
+                "dub_rms_db_after": seg_item_by_idx[i].get("dub_rms_db_after") if i in seg_item_by_idx else None,
+                "gain_db": seg_item_by_idx[i].get("gain_db") if i in seg_item_by_idx else None,
+                "distance_eq": bool(seg_item_by_idx[i].get("distance_eq", False)) if i in seg_item_by_idx else False,
+                "orig_window_sec": seg_item_by_idx[i].get("orig_window_sec") if i in seg_item_by_idx else round(utterances[i]["end"] - utterances[i]["start"], 3),
+                "dub_dur_sec": seg_item_by_idx[i].get("dub_dur_sec") if i in seg_item_by_idx else 0.0,
+                "timing_delta_sec": seg_item_by_idx[i].get("timing_delta_sec") if i in seg_item_by_idx else 0.0,
+                "missing_cue_flag": bool(seg_item_by_idx[i].get("missing_cue_flag", False)) if i in seg_item_by_idx else True,
+                "atempo": seg_item_by_idx[i].get("atempo", 1.0) if i in seg_item_by_idx else 1.0,
+                "ref_source": speaker_ref_sources.get(int(utterances[i]["speaker"])) or "colab_fallback_pool",
+                "ref_hash": (
+                    char_ref_hashes.get(char_assignments[i]["character_id"])
+                    if i in char_assignments
+                    else speaker_ref_hashes.get(int(utterances[i]["speaker"]))
+                ),
+                "character_id": char_assignments[i]["character_id"] if i in char_assignments else f"slot_{int(utterances[i]['speaker'])}",
+                "demographic_bucket": char_assignments[i]["demographic_bucket"] if i in char_assignments else speaker_profiles.get(utterances[i]["speaker_label"], {}).get("inferred_gender", "unknown"),
+                "deepgram_seed_voice_id": char_assignments[i]["deepgram_seed_voice_id"] if i in char_assignments else speaker_profiles.get(utterances[i]["speaker_label"], {}).get("seed_voice_id", ""),
+                "seed_assignment_reason": char_assignments[i].get("seed_assignment_reason", "unique_bucket_match") if i in char_assignments else "legacy_heuristic",
+                "short_cue_protected": bool(seg_item_by_idx[i].get("short_cue_protected", False)) if i in seg_item_by_idx else False,
+                "emo_applied": bool(i in char_assignments),
+                "emotion_label": char_assignments[i]["emotion_label"] if i in char_assignments else "neutral",
+                "emotion_intensity": char_assignments[i].get("emotion_intensity", 0.35) if i in char_assignments else 0.35,
+                "emo_text": char_assignments[i].get("emo_text", "calm steady narration") if i in char_assignments else "calm steady narration",
+                "emo_alpha": char_assignments[i].get("emo_alpha", 0.41) if i in char_assignments else 0.41,
+                "emo_source": char_assignments[i].get("emo_source", "neutral_fallback") if i in char_assignments else "neutral_fallback",
+                "match_source": char_assignments[i]["match_source"] if i in char_assignments else "legacy_heuristic",
+                "retries": line_diag[i]["retries"],
+                "fallback_used": line_diag[i]["fallback"],
+                "empty_skipped": line_diag[i]["empty_skipped"],
             }
             for i in range(total)
         }
+        from app.services import dubbing_audit_service
+
+        audit_report = dubbing_audit_service.build_round_trip_audit_report(
+            utterances=utterances,
+            adapted_lines=adapted_lines,
+            seg_telemetry=seg_telemetry,
+        )
+        (final_out.parent / "dub_audit_report.json").write_text(
+            json.dumps(audit_report, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
         meta.update(
             {
                 "target_language": target_language,
@@ -668,9 +1047,11 @@ async def _run_video_dub_job(
                 "bg_volume": bg_volume,
                 "speaker_map": speaker_map,
                 "speaker_profiles": speaker_profiles,
+                "cast_voice_bank": cast_voice_bank,
                 "clip_ref_db": clip_ref_db,
                 "seg_telemetry": seg_telemetry,
-                "atempo_map": {str(i): seg_items[i].get("atempo", 1.0) for i in range(total)},
+                "audit_summary": audit_report.get("summary"),
+                "atempo_map": {str(i): seg_item_by_idx.get(i, {}).get("atempo", 1.0) for i in range(total)},
                 "warning": state.get("warning"),
             }
         )

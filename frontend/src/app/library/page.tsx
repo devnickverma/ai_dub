@@ -20,7 +20,7 @@ import { AppShell } from "@/components/app-shell";
 import { ConfirmDeleteModal } from "@/components/confirm-delete-modal";
 import { MediaPreviewModal, PreviewGalleryItem } from "@/components/media-preview-modal";
 import { RenameProjectModal } from "@/components/rename-project-modal";
-import { api, ApiError, PdfProjectSummaryOut, VideoProjectSummaryOut } from "@/lib/api";
+import { api, formatUiError, PdfProjectSummaryOut, VideoProjectSummaryOut } from "@/lib/api";
 
 type StatusTab = "all" | "active" | "completed" | "stopped_failed";
 type TypeFilter = "all" | "pdf" | "video";
@@ -150,7 +150,8 @@ export default function UnifiedLibraryPage() {
     } catch (err) {
       pollFailCountRef.current += 1;
       if (pollFailCountRef.current >= 5) {
-        setErrorMsg(err instanceof ApiError ? err.message : "Failed to load library.");
+        const msg = formatUiError(err, "Failed to load library.");
+        if (msg) setErrorMsg(msg);
       }
     } finally {
       setLoading(false);
@@ -197,7 +198,8 @@ export default function UnifiedLibraryPage() {
       else await api.cancelVideoJob(item.id);
       await loadAll();
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Could not stop job.");
+      const msg = formatUiError(err, "Could not stop job.");
+      if (msg) setErrorMsg(msg);
     }
   }
 
@@ -208,7 +210,8 @@ export default function UnifiedLibraryPage() {
       else await api.deleteVideoProject(item.id);
       await loadAll();
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Delete failed.");
+      const msg = formatUiError(err, "Delete failed.");
+      if (msg) setErrorMsg(msg);
     }
   }
 
@@ -260,7 +263,8 @@ export default function UnifiedLibraryPage() {
       );
       setRenameTarget(null);
     } catch (err) {
-      setRenameError(err instanceof ApiError ? err.message : "Failed to rename project.");
+      const msg = formatUiError(err, "Failed to rename project.");
+      if (msg) setRenameError(msg);
     } finally {
       setRenaming(false);
     }
@@ -462,7 +466,8 @@ export default function UnifiedLibraryPage() {
                         </div>
                         <p className="text-xs text-[var(--text-muted)] mt-0.5">{item.description}</p>
                         <div className="text-[11px] font-mono text-[var(--text-muted)] mt-1">
-                          {item.metaLine} &bull; {item.ready ? "Completed" : "Uploaded"} {formatTimestamp(item.createdAt)}
+                          {item.metaLine} &bull; Uploaded {formatTimestamp(item.createdAt)}
+                          {item.ready ? ` • Completed ${formatTimestamp(item.createdAt)}` : ""}
                         </div>
                       </div>
                     </div>

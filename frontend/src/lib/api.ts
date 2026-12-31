@@ -257,13 +257,28 @@ export class ApiError extends Error {
   }
 }
 
+export function isTransientNetworkError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === "AbortError") return true;
+  if (err instanceof ApiError && (err.status === 0 || err.status === 502 || err.status === 503 || err.status === 504)) {
+    return true;
+  }
+  if (err instanceof Error && /timed out|timeout|aborted|unreachable|gateway|disconnected|network/i.test(err.message)) {
+    return true;
+  }
+  return false;
+}
+
+export function formatUiError(err: unknown, fallback: string): string | null {
+  if (isTransientNetworkError(err)) return null;
+  if (err instanceof ApiError) return err.message || fallback;
+  return fallback;
+}
+
 export function sanitizeHttpErrorText(status: number, rawText: string, fallbackPrefix = "Request failed"): string {
   const txt = (rawText || "").trim();
   if (!txt) return `${fallbackPrefix} (${status})`;
   if (/<(?:!doctype|html|head|body|title)\b/i.test(txt)) {
-    if (status === 502) return "Backend gateway error (HTTP 502). Retrying...";
-    if (status === 503) return "Service temporarily unavailable (HTTP 503). Please retry.";
-    if (status === 504) return "Gateway timeout (HTTP 504). Please retry.";
+    if (status === 502 || status === 503 || status === 504) return `HTTP ${status}`;
     return `${fallbackPrefix} (HTTP ${status})`;
   }
   try {
@@ -320,12 +335,12 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
       });
     } catch (err) {
       if (typeof navigator !== "undefined" && !navigator.onLine) {
-        throw new ApiError(0, "Internet disconnected. Checking connection...");
+        throw new ApiError(0, "");
       }
       if (err instanceof DOMException && err.name === "AbortError") {
-        throw new ApiError(504, "Server busy while rendering. Retrying...");
+        throw new ApiError(504, "");
       }
-      throw new ApiError(503, "Backend unreachable. Retrying...");
+      throw new ApiError(503, "");
     } finally {
       clearTimeout(timer);
     }

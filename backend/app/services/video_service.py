@@ -68,11 +68,11 @@ def is_ffmpeg_available() -> bool:
 
 
 def _run_subprocess_sync(cmd: list[str]) -> tuple[int, str]:
-    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8", errors="replace")
     return proc.returncode, proc.stdout or ""
 
 
-def _extract_ffmpeg_error(output: str) -> str:
+def _extract_ffmpeg_error(output: str, returncode: Optional[int] = None) -> str:
     """Return the actual FFmpeg failure lines rather than encoder banner noise."""
     lines = [ln.strip() for ln in (output or "").splitlines() if ln.strip()]
     err_lines = [
@@ -84,7 +84,9 @@ def _extract_ffmpeg_error(output: str) -> str:
         )
     ]
     chosen = err_lines[-4:] if err_lines else lines[-4:]
-    return " | ".join(chosen)[-500:] if chosen else "Unknown FFmpeg error"
+    if chosen:
+        return " | ".join(chosen)[-500:]
+    return f"FFmpeg exited with code {returncode} (no stderr output)" if returncode is not None else "Unknown FFmpeg error"
 
 
 def probe_media_duration(media_path: Path) -> float:
@@ -145,10 +147,13 @@ def _build_page_clip_sync(
     )
     ass_path: Optional[Path] = None
     fallback_dur = compute_wav_duration(wav_path.read_bytes()) if (wav_path and wav_path.is_file()) else silent_seconds
+    lead_in_sec = 0.15 if (wav_path and wav_path.is_file()) else 0.0
+    tail_pad_sec = 0.25 if (wav_path and wav_path.is_file()) else 0.0
     if has_subs:
+        max_chars = 32 if canvas_width < 900 else (36 if canvas_width <= 1150 else 44)
         cues = subtitle_service.build_proportional_cues(
-            [{"start_sec": 0.0, "end_sec": max(0.5, fallback_dur), "text": subtitle_text or ""}],
-            max_chars_per_line=34 if canvas_width < 900 else 44,
+            [{"start_sec": lead_in_sec, "end_sec": lead_in_sec + max(0.5, fallback_dur), "text": subtitle_text or ""}],
+            max_chars_per_line=max_chars,
         )
         if cues:
             ass_path = work_dir / f"{clip_out_path.stem}_subs.ass"
@@ -175,6 +180,10 @@ def _build_page_clip_sync(
             str(wav_path),
             "-vf",
             vf,
+            "-af",
+            f"adelay={int(lead_in_sec * 1000)}|{int(lead_in_sec * 1000)},apad=pad_dur={tail_pad_sec:.2f}",
+            "-t",
+            f"{fallback_dur + lead_in_sec + tail_pad_sec:.3f}",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -201,7 +210,6 @@ def _build_page_clip_sync(
             "+faststart",
             "-max_muxing_queue_size",
             "512",
-            "-shortest",
             str(clip_out_path),
         ]
     else:
@@ -225,6 +233,10 @@ def _build_page_clip_sync(
             str(silent_seconds),
             "-vf",
             vf,
+            "-af",
+            f"adelay={int(lead_in_sec * 1000)}|{int(lead_in_sec * 1000)},apad=pad_dur={tail_pad_sec:.2f}",
+            "-t",
+            f"{fallback_dur + lead_in_sec + tail_pad_sec:.3f}",
             "-c:v",
             "libx264",
             "-pix_fmt",
@@ -251,7 +263,6 @@ def _build_page_clip_sync(
             "+faststart",
             "-max_muxing_queue_size",
             "512",
-            "-shortest",
             str(clip_out_path),
         ]
         fallback_dur = silent_seconds
@@ -259,13 +270,23 @@ def _build_page_clip_sync(
     t0 = time.perf_counter()
     try:
         code, out = _run_subprocess_sync(cmd)
+        if (code != 0 or not clip_out_path.is_file()) and thread_arg != "1":
+            retry_cmd = list(cmd)
+            if "-threads" in retry_cmd:
+                t_idx = retry_cmd.index("-threads")
+                if t_idx + 1 < len(retry_cmd):
+                    retry_cmd[t_idx + 1] = "1"
+            print(f"[FFMPEG] retrying clip={clip_out_path.name} with -threads 1 after exit={code}", flush=True)
+            code, out = _run_subprocess_sync(retry_cmd)
     finally:
         img_path.unlink(missing_ok=True)
         if ass_path is not None:
             ass_path.unlink(missing_ok=True)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     if code != 0 or not clip_out_path.is_file():
-        raise HTTPException(status_code=500, detail=f"FFmpeg clip build failed: {_extract_ffmpeg_error(out)}")
+        err_msg = _extract_ffmpeg_error(out, code)
+        print(f"[FFMPEG_FAIL] clip={clip_out_path.name} exit={code} err={err_msg}", flush=True)
+        raise HTTPException(status_code=500, detail=f"FFmpeg clip build failed: {err_msg}")
     print(
         f"[FFMPEG] clip={clip_out_path.name} quality={quality} canvas={canvas_width}x{canvas_height} elapsed_ms={elapsed_ms} bytes={clip_out_path.stat().st_size}",
         flush=True,

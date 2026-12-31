@@ -609,8 +609,15 @@ async def _run_generate_video_job(
             state["scripts_done"] = stage1_done
             state["audio_done"] = stage2_done
             state["clips_done"] = stage3_done
+            avg_s1 = (script_ms_total / 1000.0 / stage1_done) if stage1_done > 0 else 2.0
+            avg_s2 = (tts_ms_total / 1000.0 / stage2_done) if stage2_done > 0 else 1.5
+            avg_s3 = (ffmpeg_ms_total / 1000.0 / stage3_done) if stage3_done > 0 else 1.0
+            rem_s1 = (max(0, total - stage1_done) * avg_s1) / 2.0
+            rem_s2 = (max(0, total - stage2_done) * avg_s2) / max(1, tts_worker_count)
+            rem_s3 = (max(0, total - stage3_done) * avg_s3) / max(1, clip_worker_count)
+            est_eta = max(2, int(round(max(rem_s1, rem_s2, rem_s3) + 2.0)))
             if queue_entry:
-                job_queue.update_progress(project_id, pct, label)
+                job_queue.update_progress(project_id, pct, label, eta_seconds=est_eta)
 
         def _persist_page_progress(pno: int, ctx: dict[str, Any]) -> None:
             for attempt in range(2):
@@ -712,7 +719,9 @@ async def _run_generate_video_job(
                             ctx["model_used"] = model_used
                             if res_status == "skipped" and (allow_auto_skip or ctx["user_skipped"]):
                                 ctx["skipped"] = True
-                                ctx["skip_reason"] = "Skipped"
+                                ctx["skip_reason"] = (
+                                    "User skipped" if ctx["user_skipped"] else "Auto-skipped boilerplate"
+                                )
                             else:
                                 ctx["skipped"] = False
                                 ctx["skip_reason"] = None
@@ -1497,7 +1506,7 @@ def cancel_pdf_job(
     pdf_path = storage_service.get_pdf_path(current_user.id, project.id)
     page_count = pdf_service.get_pdf_page_count(pdf_path)
     res = job_queue.cancel(project.id)
-    state = _get_project_state(project.id, current_user.id, page_count)
+    state = _get_job_state(project.id, page_count, current_user.id)
     if res in ("cancelled", "cancelling"):
         state["state"] = "cancelled"
         state["stage"] = "Stopped"
