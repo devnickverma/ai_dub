@@ -24,10 +24,13 @@ import { AppShell } from "@/components/app-shell";
 import { useAuth } from "@/components/auth-provider";
 import { ColabSetupActions } from "@/components/colab-setup-modal";
 import { ConfirmDeleteModal } from "@/components/confirm-delete-modal";
+import { StudioSelect } from "@/components/ui/studio-select";
+import { useVoicePreview } from "@/components/voice-preview-provider";
 import {
   api,
-  ApiError,
   DubTtsEngineOption,
+  formatUiError,
+  Nova3TranscriptOut,
   TargetLanguageOption,
   VideoJobStatusOut,
   VideoProjectSummaryOut,
@@ -63,8 +66,8 @@ function formatBytes(bytes: number | null | undefined): string | null {
 }
 
 function modeBadgeLabel(eng: string | undefined): string {
-  if (eng === "colab_indextts") return "Colab GPU";
-  return "Deepgram";
+  if (eng === "colab_indextts" || !eng) return "Colab GPU";
+  return "Colab GPU";
 }
 
 export default function VideoDubbingStudioPage() {
@@ -82,17 +85,18 @@ export default function VideoDubbingStudioPage() {
   const [activeProject, setActiveProject] = useState<VideoProjectSummaryOut | null>(null);
   const [jobStatus, setJobStatus] = useState<VideoJobStatusOut | null>(null);
   const [targetLanguage, setTargetLanguage] = useState<TargetLanguageOption>("EN");
-  const [ttsEngine, setTtsEngine] = useState<DubTtsEngineOption>("cloud_deepgram");
+  const [ttsEngine, setTtsEngine] = useState<DubTtsEngineOption>("colab_indextts");
   const [bgVolume, setBgVolume] = useState<number>(0.12);
   const [toneBrief, setToneBrief] = useState<string>("");
   const [includeSubtitles, setIncludeSubtitles] = useState<boolean>(true);
   const [useCustomRange, setUseCustomRange] = useState<boolean>(false);
   const [clipStartSec, setClipStartSec] = useState<number>(0);
   const [clipEndSec, setClipEndSec] = useState<number>(45);
-  const [fastSeparation, setFastSeparation] = useState<boolean>(true);
+  const [transcribing, setTranscribing] = useState<boolean>(false);
+  const [transcriptOut, setTranscriptOut] = useState<Nova3TranscriptOut | null>(null);
+  const [transcribeLang, setTranscribeLang] = useState<string>("multi");
   const [voiceCatalog, setVoiceCatalog] = useState<VoiceCatalogEngineOut[]>([]);
-  const [playingDemoKey, setPlayingDemoKey] = useState<string | null>(null);
-  const demoAudioRef = useRef<HTMLAudioElement | null>(null);
+  const { playingVoiceId, loadingVoiceId, errorMessage: voicePreviewError, toggleVoice } = useVoicePreview();
   const [videoVersion, setVideoVersion] = useState<number>(() => Date.now());
 
   const pollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -112,7 +116,8 @@ export default function VideoDubbingStudioPage() {
       setProjects(list);
       return list;
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Failed to load video library.");
+      const msg = formatUiError(err, "Failed to load video library.");
+      if (msg) setErrorMsg(msg);
       return [];
     } finally {
       setLoadingLibrary(false);
@@ -122,11 +127,14 @@ export default function VideoDubbingStudioPage() {
   const startPolling = useCallback(
     (projectId: string) => {
       stopPolling();
+      let failCount = 0;
       pollRef.current = setInterval(async () => {
+        if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
         try {
           const st = await api.getVideoStatus(projectId);
+          failCount = 0;
           setJobStatus(st);
-          if (st.state === "completed" || st.state === "failed") {
+          if (st.state === "completed" || st.state === "failed" || st.state === "cancelled") {
             stopPolling();
             if (st.state === "completed") {
               setVideoVersion(Date.now());
@@ -134,9 +142,12 @@ export default function VideoDubbingStudioPage() {
             }
           }
         } catch {
-          stopPolling();
+          failCount += 1;
+          if (failCount >= 6) {
+            stopPolling();
+          }
         }
-      }, 1500);
+      }, 2000);
     },
     [stopPolling, loadLibrary]
   );
@@ -149,11 +160,13 @@ export default function VideoDubbingStudioPage() {
         const st = await api.getVideoProject(proj.id);
         setJobStatus(st);
         setTargetLanguage(st.target_language || "EN");
-        setTtsEngine(st.tts_engine || "cloud_deepgram");
+        setTtsEngine("colab_indextts");
+        setTranscriptOut(null);
         setBgVolume(typeof st.bg_volume === "number" ? st.bg_volume : 0.12);
         if (st.state === "running") startPolling(proj.id);
       } catch (err) {
-        setErrorMsg(err instanceof ApiError ? err.message : "Failed to open video project.");
+        const msg = formatUiError(err, "Failed to open video project.");
+        if (msg) setErrorMsg(msg);
       }
     },
     [startPolling]
@@ -177,7 +190,7 @@ export default function VideoDubbingStudioPage() {
                 if (!active) return;
                 setJobStatus(st);
                 setTargetLanguage(st.target_language || "EN");
-                setTtsEngine(st.tts_engine || "cloud_deepgram");
+                setTtsEngine("colab_indextts");
                 setBgVolume(typeof st.bg_volume === "number" ? st.bg_volume : 0.12);
                 if (st.state === "running") startPolling(match.id);
               });
@@ -188,15 +201,12 @@ export default function VideoDubbingStudioPage() {
       .catch((err) => {
         if (!active) return;
         setLoadingLibrary(false);
-        setErrorMsg(err instanceof ApiError ? err.message : "Failed to load video library.");
+        const msg = formatUiError(err, "Failed to load video library.");
+        if (msg) setErrorMsg(msg);
       });
     return () => {
       active = false;
       stopPolling();
-      if (demoAudioRef.current) {
-        demoAudioRef.current.pause();
-        demoAudioRef.current = null;
-      }
     };
   }, [startPolling, stopPolling]);
 
@@ -212,26 +222,6 @@ export default function VideoDubbingStudioPage() {
       active = false;
     };
   }, []);
-
-  function toggleVoiceDemo(engine: string, voiceId: string) {
-    const key = `${engine}:${voiceId}`;
-    if (playingDemoKey === key && demoAudioRef.current) {
-      demoAudioRef.current.pause();
-      demoAudioRef.current = null;
-      setPlayingDemoKey(null);
-      return;
-    }
-    if (demoAudioRef.current) {
-      demoAudioRef.current.pause();
-      demoAudioRef.current = null;
-    }
-    const audio = new Audio(api.getVoiceDemoUrl(engine, voiceId));
-    demoAudioRef.current = audio;
-    setPlayingDemoKey(key);
-    audio.onended = () => setPlayingDemoKey(null);
-    audio.onerror = () => setPlayingDemoKey(null);
-    audio.play().catch(() => setPlayingDemoKey(null));
-  }
 
   function validateVideoFile(file: File): string | null {
     const lower = file.name.toLowerCase();
@@ -261,7 +251,8 @@ export default function VideoDubbingStudioPage() {
       await loadLibrary();
       await openProject(created);
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Video upload failed.");
+      const msg = formatUiError(err, "Video upload failed.");
+      if (msg) setErrorMsg(msg);
     } finally {
       setUploading(false);
     }
@@ -278,7 +269,8 @@ export default function VideoDubbingStudioPage() {
       }
       await loadLibrary();
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Delete failed.");
+      const msg = formatUiError(err, "Delete failed.");
+      if (msg) setErrorMsg(msg);
     }
   }
 
@@ -310,19 +302,20 @@ export default function VideoDubbingStudioPage() {
     try {
       await api.generateDubbedVideo(activeProject.id, {
         target_language: targetLanguage,
-        tts_engine: ttsEngine,
+        tts_engine: "colab_indextts",
         bg_volume: bgVolume,
         tone_brief: toneBrief.trim() || undefined,
         include_subtitles: includeSubtitles,
         clip_start_sec: useCustomRange ? clipStartSec : undefined,
         clip_end_sec: useCustomRange ? clipEndSec : undefined,
-        fast_separation: ttsEngine === "cloud_deepgram" ? fastSeparation : false,
+        fast_separation: false,
         force_regenerate: forceRegenerate,
       });
       stopPolling();
       router.push("/library");
     } catch (err) {
-      setErrorMsg(err instanceof ApiError ? err.message : "Could not start video dubbing.");
+      const msg = formatUiError(err, "Could not start video dubbing.");
+      if (msg) setErrorMsg(msg);
     }
   }
 
@@ -402,7 +395,13 @@ export default function VideoDubbingStudioPage() {
         )}
 
         {!activeProject ? (
-          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+          <div className="max-w-3xl mx-auto space-y-4">
+            <div className="flex items-center justify-between flex-wrap gap-2">
+              <span className="text-xs font-mono text-slate-400">UPLOAD VIDEO FOR DUBBING OR TRANSCRIPTION</span>
+              <Link href="/library" className="text-xs font-mono text-sky-400 hover:underline">
+                View Library &rarr;
+              </Link>
+            </div>
             <form
               onSubmit={handleUpload}
               onDragOver={(e) => {
@@ -471,157 +470,60 @@ export default function VideoDubbingStudioPage() {
                 {uploading ? "Uploading & Probing..." : "Upload Video"}
               </button>
             </form>
-
-            <div className="lg:col-span-2 border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-4">
-              <div className="flex items-center justify-between flex-wrap gap-2">
-                <span className="text-xs font-mono font-semibold text-slate-300">DRAFT VIDEO PROJECTS</span>
-                <Link href="/library" className="text-xs font-mono text-sky-400 hover:text-sky-300 hover:underline">
-                  View completed in Library &rarr;
-                </Link>
-              </div>
-              {(() => {
-                const draftVideos = projects.filter(
-                  (p) => !p.video_ready && p.queue_status !== "completed"
-                );
-                if (loadingLibrary) {
-                  return <div className="py-12 text-center text-xs text-slate-500 font-mono">Loading videos...</div>;
-                }
-                if (draftVideos.length === 0) {
-                  return (
-                    <div className="py-12 text-center text-xs text-slate-400 border border-white/10 rounded-xl bg-black/40">
-                      No ungenerated videos waiting here. Upload a new video on the left, or view completed dubs in{" "}
-                      <Link href="/library" className="text-sky-400 hover:underline">
-                        Library
-                      </Link>
-                      .
-                    </div>
-                  );
-                }
-                return (
-                  <div className="space-y-2.5">
-                    {draftVideos.slice(0, 8).map((p) => (
-                      <div
-                        key={p.id}
-                        className="border border-white/10 bg-black/40 rounded-xl px-4 py-3 flex items-center justify-between gap-3"
-                      >
-                        <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                          <Film className="w-4 h-4 text-sky-400 shrink-0 mt-0.5" />
-                          <div className="min-w-0 flex-1">
-                            <div className="text-xs font-semibold text-white truncate">{p.title}</div>
-                            <div className="text-[11px] font-mono text-slate-400 mt-0.5">
-                              {formatDuration(p.duration_sec)} &bull; Uploaded {new Date(p.created_at).toLocaleString()}
-                            </div>
-                          </div>
-                        </div>
-                        <div className="flex items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={() => openProject(p)}
-                            className="px-3 py-1.5 rounded-lg bg-sky-600 hover:bg-sky-500 text-xs font-medium text-white transition"
-                          >
-                            Configure &amp; Dub
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setDeleteTarget(p)}
-                            aria-label="Delete project"
-                            className="p-1.5 rounded-lg border border-white/10 hover:border-red-500/50 text-slate-400 hover:text-red-300 transition"
-                          >
-                            <Trash2 className="w-3.5 h-3.5" />
-                          </button>
-                        </div>
-                      </div>
-                    ))}
-                  </div>
-                );
-              })()}
-            </div>
           </div>
         ) : (
           <div className="grid grid-cols-1 lg:grid-cols-3 gap-5 items-start">
             <div className="border border-slate-800 bg-[#111827] rounded-xl p-5 space-y-4">
               <div className="text-xs font-mono font-semibold text-sky-400">DUBBING SETUP</div>
 
+              <StudioSelect
+                label="Target Language"
+                disabled={isRunning}
+                value={targetLanguage}
+                options={TARGET_LANGUAGES.map((l) => ({
+                  value: l.code,
+                  label: l.label,
+                }))}
+                onChange={(val) => setTargetLanguage(val as TargetLanguageOption)}
+              />
+
               <div>
-                <label className="block text-[10px] font-mono text-slate-400 mb-1">Target Language</label>
-                <select
-                  disabled={isRunning}
-                  value={targetLanguage}
-                  onChange={(e) => setTargetLanguage(e.target.value as TargetLanguageOption)}
-                  className="w-full px-2.5 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs text-slate-100 focus:outline-none focus:border-sky-500"
+                <label className="block text-[10px] font-mono text-slate-400 mb-1">Execution Engine</label>
+                <div
+                  className={`rounded-lg p-2.5 space-y-2 border transition ${
+                    voiceCloningReady
+                      ? "border-emerald-500/40 bg-emerald-500/10"
+                      : "border-red-500/40 bg-red-500/10"
+                  }`}
                 >
-                  {TARGET_LANGUAGES.map((l) => (
-                    <option key={l.code} value={l.code}>
-                      {l.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div>
-                <label className="block text-[10px] font-mono text-slate-400 mb-1">Execution Mode &amp; Voices</label>
-                <div className="grid grid-cols-2 gap-1.5">
-                  <button
-                    type="button"
-                    disabled={isRunning}
-                    onClick={() => setTtsEngine("cloud_deepgram")}
-                    className={`py-2 px-2 rounded-lg text-[11px] font-mono border transition ${
-                      ttsEngine === "cloud_deepgram"
-                        ? "border-sky-500 bg-sky-600/20 text-sky-200 font-semibold"
-                        : "border-slate-800 bg-[#0b0f17] text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    Deepgram
-                  </button>
-                  <button
-                    type="button"
-                    disabled={isRunning}
-                    onClick={() => setTtsEngine("colab_indextts")}
-                    className={`py-2 px-2 rounded-lg text-[11px] font-mono border transition ${
-                      ttsEngine === "colab_indextts"
-                        ? "border-amber-500 bg-amber-600/20 text-amber-200 font-semibold"
-                        : "border-slate-800 bg-[#0b0f17] text-slate-400 hover:text-slate-200"
-                    }`}
-                  >
-                    Colab GPU
-                  </button>
-                </div>
-                {ttsEngine === "colab_indextts" && (
-                  <div className="mt-2.5 space-y-2 border border-slate-800 bg-[#0b0f17] rounded-lg p-3">
-                    {!voiceCloningReady && (
-                      <p className="text-[11px] text-amber-300">
-                        Colab GPU not linked yet.{" "}
-                        <Link href="/settings" className="underline">
-                          Paste your Cloud GPU Connection URL in Settings
-                        </Link>
-                        .
-                      </p>
-                    )}
-                    <ColabSetupActions />
+                  <div className="flex items-center justify-between gap-2 text-xs">
+                    <span
+                      className={`font-mono font-semibold ${
+                        voiceCloningReady ? "text-emerald-300" : "text-red-300"
+                      }`}
+                    >
+                      Colab GPU (IndexTTS-2.5)
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-mono border ${
+                        voiceCloningReady
+                          ? "border-emerald-500/40 bg-emerald-500/15 text-emerald-300"
+                          : "border-red-500/40 bg-red-500/15 text-red-300"
+                      }`}
+                    >
+                      {voiceCloningReady ? "Connected" : "Disconnected"}
+                    </span>
                   </div>
-                )}
-                {ttsEngine !== "colab_indextts" && targetLanguage !== "EN" && (
-                  <p className="text-[11px] text-amber-300 mt-1.5">
-                    Selected mode is optimized for English. Use Google Colab GPU for native {targetLanguage} dubbing.
-                  </p>
-                )}
-              </div>
-
-              <div>
-                <div className="flex items-center justify-between text-[10px] font-mono text-slate-400 mb-1">
-                  <span>Background Audio Mix</span>
-                  <span className="text-sky-300">{Math.round(bgVolume * 100)}%</span>
+                  {!voiceCloningReady && (
+                    <p className="text-[11px] text-red-200 leading-snug">
+                      Colab GPU not linked.{" "}
+                      <Link href="/settings" className="underline font-medium">
+                        Connect in Settings
+                      </Link>
+                    </p>
+                  )}
+                  <ColabSetupActions />
                 </div>
-                <input
-                  type="range"
-                  min={0}
-                  max={0.25}
-                  step={0.01}
-                  disabled={isRunning}
-                  value={bgVolume}
-                  onChange={(e) => setBgVolume(Number(e.target.value))}
-                  className="w-full accent-sky-500"
-                />
               </div>
 
               <div>
@@ -742,7 +644,7 @@ export default function VideoDubbingStudioPage() {
 
               <div className="space-y-2">
                 <label className="flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
-                  <span>Include Subtitles (max 2 lines)</span>
+                  <span>Subtitles</span>
                   <input
                     type="checkbox"
                     disabled={isRunning}
@@ -751,18 +653,6 @@ export default function VideoDubbingStudioPage() {
                     className="accent-sky-500 w-4 h-4"
                   />
                 </label>
-                {ttsEngine === "cloud_deepgram" && (
-                  <label className="flex items-center justify-between gap-2 text-xs text-slate-200 cursor-pointer">
-                    <span>Fast Vocal Ducking (10x faster)</span>
-                    <input
-                      type="checkbox"
-                      disabled={isRunning}
-                      checked={fastSeparation}
-                      onChange={(e) => setFastSeparation(e.target.checked)}
-                      className="accent-sky-500 w-4 h-4"
-                    />
-                  </label>
-                )}
               </div>
 
               <div>
@@ -866,6 +756,79 @@ export default function VideoDubbingStudioPage() {
                 </div>
               )}
 
+              <div className="border-t border-slate-800 pt-4 space-y-3">
+                <div className="flex items-center justify-between flex-wrap gap-2">
+                  <div>
+                    <h3 className="text-xs font-mono font-semibold text-slate-200">
+                      TRANSCRIBE &amp; SUBTITLES (DEEPGRAM NOVA-3)
+                    </h3>
+                    <p className="text-[11px] text-slate-400">
+                      Extract diarized transcript and download .srt, .vtt, or .txt without running Colab GPU.
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <select
+                      value={transcribeLang}
+                      onChange={(e) => setTranscribeLang(e.target.value)}
+                      disabled={transcribing}
+                      className="px-2 py-1.5 rounded-md bg-[#0b0f17] border border-slate-700 text-xs font-mono text-slate-200"
+                    >
+                      <option value="multi">Auto (Multi)</option>
+                      <option value="en">English (en)</option>
+                      <option value="es">Spanish (es)</option>
+                      <option value="ja">Japanese (ja)</option>
+                      <option value="zh">Chinese (zh)</option>
+                      <option value="ar">Arabic (ar)</option>
+                    </select>
+                    <button
+                      type="button"
+                      disabled={transcribing || !cloudAiReady}
+                      onClick={async () => {
+                        setErrorMsg(null);
+                        setTranscribing(true);
+                        try {
+                          const out = await api.transcribeVideoNova3(activeProject.id, true, transcribeLang);
+                          setTranscriptOut(out);
+                        } catch (err) {
+                          const msg = formatUiError(err, "Transcription failed.");
+                          if (msg) setErrorMsg(msg);
+                        } finally {
+                          setTranscribing(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-500 disabled:opacity-50 text-xs font-medium text-white transition"
+                    >
+                      {transcribing ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Wand2 className="w-3.5 h-3.5" />}
+                      {transcribing ? "Transcribing..." : "Transcribe Video"}
+                    </button>
+                  </div>
+                </div>
+                {transcriptOut && (
+                  <div className="space-y-2 rounded-lg border border-slate-800 bg-[#0b0f17] p-3">
+                    <div className="flex items-center justify-between flex-wrap gap-2">
+                      <span className="text-[11px] font-mono text-emerald-300">
+                        {transcriptOut.utterances.length} utterances extracted
+                      </span>
+                      <div className="flex items-center gap-1.5">
+                        {(["srt", "vtt", "txt"] as const).map((fmt) => (
+                          <a
+                            key={fmt}
+                            href={api.getVideoTranscriptDownloadUrl(activeProject.id, fmt)}
+                            download
+                            className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-[10px] font-mono text-slate-200 uppercase"
+                          >
+                            <Download className="w-2.5 h-2.5" />.{fmt}
+                          </a>
+                        ))}
+                      </div>
+                    </div>
+                    <pre className="max-h-40 overflow-y-auto whitespace-pre-wrap text-[11px] font-mono text-slate-300 leading-relaxed">
+                      {transcriptOut.txt || transcriptOut.transcript}
+                    </pre>
+                  </div>
+                )}
+              </div>
+
               {voiceCatalog.length > 0 && (
                 <div className="border-t border-slate-800 pt-4 space-y-2.5">
                   <div className="flex items-center justify-between">
@@ -885,11 +848,11 @@ export default function VideoDubbingStudioPage() {
                         <p className="text-[11px] text-slate-400">{activeCat.tagline}</p>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto pr-1">
                           {activeCat.voices.map((v) => {
-                            const demoKey = `${activeCat.id}:${v.id}`;
-                            const isPlaying = playingDemoKey === demoKey;
+                            const isPlaying = playingVoiceId === v.id;
+                            const isLoading = loadingVoiceId === v.id;
                             return (
                               <div
-                                key={demoKey}
+                                key={`${activeCat.id}:${v.id}`}
                                 className="flex items-center justify-between gap-2 px-2.5 py-2 rounded-lg border border-slate-800 bg-[#0b0f17]"
                               >
                                 <div className="min-w-0">
@@ -900,16 +863,25 @@ export default function VideoDubbingStudioPage() {
                                 </div>
                                 <button
                                   type="button"
-                                  onClick={() => toggleVoiceDemo(activeCat.id, v.id)}
+                                  onClick={() => toggleVoice(v.id)}
                                   className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-700 bg-slate-800 hover:bg-slate-700 text-[10px] font-mono text-sky-300 shrink-0 transition"
                                 >
-                                  {isPlaying ? <Square className="w-2.5 h-2.5" /> : <Play className="w-2.5 h-2.5" />}
-                                  {isPlaying ? "Stop" : "Play Demo"}
+                                  {isLoading ? (
+                                    <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                  ) : isPlaying ? (
+                                    <Square className="w-2.5 h-2.5 fill-current" />
+                                  ) : (
+                                    <Play className="w-2.5 h-2.5 fill-current" />
+                                  )}
+                                  {isLoading ? "Loading" : isPlaying ? "Stop" : "Play Demo"}
                                 </button>
                               </div>
                             );
                           })}
                         </div>
+                        {voicePreviewError && (
+                          <p className="text-[11px] text-slate-300">{voicePreviewError}</p>
+                        )}
                       </div>
                     );
                   })()}

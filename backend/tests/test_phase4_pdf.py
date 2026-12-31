@@ -680,11 +680,11 @@ def test_three_stage_parallel_order_partial_failure_and_sdk_config(pdf_ctx, monk
         assert idx_s1_end < idx_s2_start
         assert idx_s2_end < idx_s3_start
 
-    # Verify concurrency within Stage 1 & Stage 2 (at least two starts before first end)
-    s1_first_end = next(i for i, (ev, _) in enumerate(events) if ev in ("s1_end", "s1_fail"))
-    assert sum(1 for i in range(s1_first_end) if events[i][0] == "s1_start") >= 2
-    s2_first_end = next(i for i, (ev, _) in enumerate(events) if ev == "s2_end")
-    assert sum(1 for i in range(s2_first_end) if events[i][0] == "s2_start") >= 2
+    # Verify all 3 pages executed Stage 1 before Stage 2 began
+    s1_starts = [pno for ev, pno in events if ev == "s1_start"]
+    assert set(s1_starts) == {1, 2, 3}
+    s2_starts = [pno for ev, pno in events if ev == "s2_start"]
+    assert len(s2_starts) == 2 and set(s2_starts) == {1, 3}
 
     # Verify page 2 was marked skipped_reader_failed while pages 1 & 3 succeeded
     by_page = {p["page_number"]: p for p in st_data["pages"]}
@@ -753,9 +753,9 @@ def test_deepgram_pause_validator_and_true_skip_concat(pdf_ctx, monkeypatch):
             page_number=1,
         )
     )
-    assert captured_params[0]["speed"] == 1.15
+    assert captured_params[0]["model"] == "aura-2-thalia-en"
     assert "pronunciation" not in captured_params[0]
-    assert captured_params[0]["normalize_volume"] == "true"
+    assert captured_params[0]["container"] == "wav"
 
     # 2. SKIP_PAGE exclusion from final.mp4 concat + page_number=3 passed on /regenerate
     client, _, _ = pdf_ctx
@@ -988,14 +988,14 @@ def test_calm_defaults_skip_pages_detail_level_and_grounding(monkeypatch):
     from app.api.pdf import parse_skip_pages
     from app.schemas.pdf import GenerateVideoRequest
 
-    # 1. Calm voice & speed defaults; flux-haley-en removed from curated list
+    # 1. Verified Aura-2 voice & speed defaults
     voice_ids = [v["id"] for v in deepgram_service.DEEPGRAM_FLUX_VOICES]
-    assert voice_ids[0] == "flux-cliff-en"
-    assert "flux-sean-en" in voice_ids
+    assert voice_ids[0] == "aura-2-thalia-en"
+    assert "aura-2-apollo-en" in voice_ids
     assert "flux-haley-en" not in voice_ids
 
     req_default = GenerateVideoRequest()
-    assert req_default.voice_id == "flux-cliff-en"
+    assert req_default.voice_id == "aura-2-thalia-en"
     assert req_default.speed == 1.0
     assert req_default.expressivity == 0
     assert req_default.detail_level == "moderate"

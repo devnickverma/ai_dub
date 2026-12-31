@@ -1,32 +1,304 @@
 @import "tailwindcss";
 
-:root {
-  --background: #030508;
-  --foreground: #f8fafc;
-  --surface: rgba(15, 23, 42, 0.55);
-  --border-subtle: rgba(255, 255, 255, 0.1);
+@custom-variant dark (&:where(.dark, .dark *));
+
+:root,
+html.dark {
+  --canvas: #0b0c0f;
+  --surface: #13151a;
+  --surface-2: #1b1e26;
+  --border-hairline: #272b36;
+  --border-hover: #3a4050;
+  --text-primary: #f4f6fa;
+  --text-muted: #9ba3b4;
+  --accent: #6366f1;
+  --accent-hover: #818cf8;
+  --action-bg: #6366f1;
+  --action-fg: #ffffff;
+  color-scheme: dark;
+}
+
+html.light {
+  --canvas: #f7f8fa;
+  --surface: #ffffff;
+  --surface-2: #f1f3f7;
+  --border-hairline: #e2e5ec;
+  --border-hover: #cbd1de;
+  --text-primary: #111318;
+  --text-muted: #525a6b;
+  --accent: #4f46e5;
+  --accent-hover: #4338ca;
+  --action-bg: #4f46e5;
+  --action-fg: #ffffff;
+  color-scheme: light;
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
+  --color-background: var(--canvas);
+  --color-foreground: var(--text-primary);
   --color-surface: var(--surface);
   --font-sans: var(--font-inter), ui-sans-serif, system-ui, sans-serif;
   --font-mono: var(--font-jetbrains-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
 }
 
 body {
-  background-color: var(--background);
-  background-image:
-    radial-gradient(ellipse 80% 50% at 50% -15%, rgba(30, 58, 138, 0.22), transparent),
-    radial-gradient(ellipse 60% 40% at 85% 100%, rgba(15, 23, 42, 0.45), transparent);
-  background-attachment: fixed;
-  color: var(--foreground);
+  background-color: var(--canvas);
+  color: var(--text-primary);
   font-family: var(--font-sans);
+  transition: background-color 0.15s ease, color 0.15s ease;
 }
 
-.glass-panel {
-  background: rgba(10, 14, 22, 0.68);
-  backdrop-filter: blur(18px);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+html.dark body {
+  background-image:
+    radial-gradient(ellipse 80% 50% at 15% 0%, rgba(99, 102, 241, 0.13), transparent 60%),
+    radial-gradient(ellipse 65% 45% at 88% 12%, rgba(6, 182, 212, 0.10), transparent 55%),
+    radial-gradient(ellipse 70% 50% at 50% 100%, rgba(168, 85, 247, 0.08), transparent 60%);
+  background-attachment: fixed;
+}
+
+html.light body {
+  background-image:
+    radial-gradient(ellipse 80% 50% at 15% 0%, rgba(99, 102, 241, 0.08), transparent 60%),
+    radial-gradient(ellipse 65% 45% at 88% 12%, rgba(6, 182, 212, 0.07), transparent 55%),
+    radial-gradient(ellipse 70% 50% at 50% 100%, rgba(168, 85, 247, 0.05), transparent 60%);
+  background-attachment: fixed;
+}
+
+.glass-card {
+  background: rgba(19, 21, 26, 0.72);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 14px 36px -12px rgba(0, 0, 0, 0.45);
+}
+
+html.light .glass-card {
+  background: rgba(255, 255, 255, 0.82);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(15, 23, 42, 0.09);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.85), 0 12px 30px -12px rgba(15, 23, 42, 0.12);
+}
+
+.glass-btn {
+  background: rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: var(--text-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 8px 24px -8px rgba(148, 163, 184, 0.25);
+}
+.glass-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.32);
+}
+html.light .glass-btn {
+  background: rgba(15, 23, 42, 0.08);
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  color: var(--text-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 8px 24px -8px rgba(15, 23, 42, 0.12);
+}
+html.light .glass-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.14);
+  border-color: rgba(15, 23, 42, 0.26);
+}
+
+.pill-tts {
+  background-color: rgba(217, 70, 239, 0.14);
+  border-color: rgba(217, 70, 239, 0.32);
+  color: #e879f9;
+}
+html.light .glass-btn {
+  background: rgba(255, 255, 255, 0.1);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  color: var(--text-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 8px 24px -8px rgba(148, 163, 184, 0.25);
+}
+.glass-btn:hover:not(:disabled) {
+  background: rgba(255, 255, 255, 0.16);
+  border-color: rgba(255, 255, 255, 0.32);
+}
+html.light .glass-btn {
+  background: rgba(15, 23, 42, 0.08);
+  border: 1px solid rgba(15, 23, 42, 0.16);
+  color: var(--text-primary);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.7), 0 8px 24px -8px rgba(15, 23, 42, 0.12);
+}
+html.light .glass-btn:hover:not(:disabled) {
+  background: rgba(15, 23, 42, 0.14);
+  border-color: rgba(15, 23, 42, 0.26);
+}
+
+.pill-tts {
+  color: #a21caf;
+}
+
+.pill-stt {
+  background-color: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.32);
+  color: #34d399;
+}
+html.light .pill-stt {
+  color: #047857;
+}
+
+.pill-voices {
+  background-color: rgba(245, 158, 11, 0.14);
+  border-color: rgba(245, 158, 11, 0.32);
+  color: #fbbf24;
+}
+html.light .pill-voices {
+  color: #b45309;
+}
+
+/* Fix browser autofill muddy blue-gray tint in Dark & Light modes */
+input:-webkit-autofill,
+input:-webkit-autofill:hover,
+input:-webkit-autofill:focus,
+textarea:-webkit-autofill,
+select:-webkit-autofill {
+  -webkit-text-fill-color: var(--text-primary) !important;
+  -webkit-box-shadow: 0 0 0 1000px var(--surface-2) inset !important;
+  box-shadow: 0 0 0 1000px var(--surface-2) inset !important;
+  caret-color: var(--text-primary) !important;
+  transition: background-color 9999s ease-out 0s;
+}
+
+/* Semantic Soft-Tinted Pills */
+.pill-pdf {
+  background-color: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.28);
+  color: #fbbf24;
+}
+html.light .pill-pdf {
+  color: #b45309;
+}
+
+.pill-video {
+  background-color: rgba(6, 182, 212, 0.12);
+  border-color: rgba(6, 182, 212, 0.28);
+  color: #22d3ee;
+}
+html.light .pill-video {
+  color: #0e7490;
+}
+
+.pill-ready {
+  background-color: rgba(16, 185, 129, 0.14);
+  border-color: rgba(16, 185, 129, 0.3);
+  color: #34d399;
+}
+html.light .pill-ready {
+  color: #059669;
+}
+
+.pill-active {
+  background-color: rgba(99, 102, 241, 0.16);
+  border-color: rgba(99, 102, 241, 0.35);
+  color: #818cf8;
+}
+html.light .pill-active {
+  color: #4f46e5;
+}
+
+.pill-failed {
+  background-color: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.3);
+  color: #f87171;
+}
+html.light .pill-failed {
+  color: #dc2626;
+}
+
+/* Compatibility mapping for remaining legacy slate/navy utilities */
+html.dark .bg-\[\#0b0f17\],
+html.dark .bg-\[\#030508\] {
+  background-color: var(--canvas) !important;
+}
+html.dark .bg-\[\#111827\],
+html.dark .bg-\[\#0f1623\] {
+  background-color: var(--surface) !important;
+}
+html.dark .border-slate-800,
+html.dark .border-slate-700 {
+  border-color: var(--border-hairline) !important;
+}
+
+html.light .bg-\[\#0b0f17\],
+html.light .bg-\[\#030508\],
+html.light .bg-black\/40,
+html.light .bg-black\/55,
+html.light .bg-black\/60,
+html.light .bg-black\/70 {
+  background-color: var(--surface-2) !important;
+}
+html.light .bg-\[\#111827\],
+html.light .bg-\[\#0f1623\],
+html.light .bg-zinc-950\/90,
+html.light .bg-slate-900,
+html.light .bg-slate-800 {
+  background-color: var(--surface) !important;
+}
+html.light .border-slate-800,
+html.light .border-slate-700,
+html.light .border-white\/10,
+html.light .border-white\/15 {
+  border-color: var(--border-hairline) !important;
+}
+html.light .text-white,
+html.light .text-slate-100,
+html.light .text-slate-200,
+html.light .text-slate-300 {
+  color: var(--text-primary) !important;
+}
+html.light .text-slate-400,
+html.light .text-slate-500 {
+  color: var(--text-muted) !important;
+}
+
+/* Primary Indigo CTA normalization for legacy emerald-600/sky-600 action buttons */
+.bg-emerald-600,
+.bg-sky-600 {
+  background-color: var(--accent) !important;
+  color: #ffffff !important;
+}
+.bg-emerald-600:hover,
+.bg-sky-600:hover {
+  background-color: var(--accent-hover) !important;
+}
+.bg-sky-500,
+.bg-emerald-500 {
+  background-color: var(--accent) !important;
+}
+
+@keyframes wavePulse {
+  0%, 100% {
+    transform: scaleY(0.35);
+    opacity: 0.55;
+  }
+  50% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.wave-bar {
+  transform-origin: bottom;
+  animation: wavePulse 1.4s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .wave-bar {
+    animation: none;
+    transform: scaleY(0.7);
+  }
+}
+
+.landing-grid-bg {
+  background-image:
+    linear-gradient(to right, var(--border-hairline) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--border-hairline) 1px, transparent 1px);
+  background-size: 48px 48px;
 }

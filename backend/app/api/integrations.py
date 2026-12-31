@@ -83,14 +83,26 @@ def update_integrations(
         integ.deepgram_key_encrypted = encrypt_secret(val) if val else None
 
     if "indextts_url" in fields:
-        if req.indextts_url and req.indextts_url.strip():
-            integ.indextts_url = validate_worker_url(req.indextts_url)
-        else:
-            integ.indextts_url = None
+        if not req.indextts_url or not req.indextts_url.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Cloud GPU Connection URL cannot be empty. Use Disconnect to remove a saved connection.",
+            )
+        integ.indextts_url = validate_worker_url(req.indextts_url)
 
-    if "indextts_token" in fields and req.indextts_token is not None:
-        val = req.indextts_token.strip()
-        integ.indextts_token_encrypted = encrypt_secret(val) if val else None
+    if "indextts_token" in fields:
+        if not req.indextts_token or not req.indextts_token.strip():
+            raise HTTPException(
+                status_code=400,
+                detail="Access Token cannot be empty. Use Disconnect to remove a saved connection.",
+            )
+        integ.indextts_token_encrypted = encrypt_secret(req.indextts_token.strip())
+
+    if "indextts_url" in fields and not integ.indextts_token_encrypted:
+        raise HTTPException(
+            status_code=400,
+            detail="Access Token is required when linking a Cloud GPU Connection URL.",
+        )
 
     if "preferred_tts_provider" in fields and req.preferred_tts_provider is not None:
         integ.preferred_tts_provider = req.preferred_tts_provider
@@ -141,7 +153,9 @@ async def test_indextts_worker(
     elif integ.indextts_token_encrypted:
         token = decrypt_secret(integ.indextts_token_encrypted)
 
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = {"User-Agent": "ai-dub-backend/1.0"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     health_url = f"{safe_url}/health"
 
     try:

@@ -1,5 +1,6 @@
 """Lazy per-page PDF validation, text extraction, and PNG rendering via PyMuPDF."""
 
+import gc
 from pathlib import Path
 from typing import Any, Optional
 
@@ -7,6 +8,7 @@ import pymupdf
 from fastapi import HTTPException
 
 from app.core.config import settings
+from app.core.database import sanitize_db_text
 
 IMAGE_BASED_TEXT_THRESHOLD = 25
 
@@ -36,7 +38,7 @@ def validate_and_inspect_pdf(data: bytes) -> tuple[int, Optional[str]]:
                 raise HTTPException(status_code=400, detail="PDF has zero pages.")
             meta_title = (doc.metadata or {}).get("title") or None
             if meta_title:
-                meta_title = meta_title.strip() or None
+                meta_title = sanitize_db_text(meta_title).strip() or None
             return page_count, meta_title
     except HTTPException:
         raise
@@ -60,7 +62,7 @@ def validate_and_inspect_pdf_file(pdf_path: Path) -> tuple[int, Optional[str]]:
                 raise HTTPException(status_code=400, detail="PDF has zero pages.")
             meta_title = (doc.metadata or {}).get("title") or None
             if meta_title:
-                meta_title = meta_title.strip() or None
+                meta_title = sanitize_db_text(meta_title).strip() or None
             return page_count, meta_title
     except HTTPException:
         raise
@@ -88,7 +90,7 @@ def extract_page_text(pdf_path: Path, page_number: int) -> tuple[str, int, bool]
                     detail=f"Page {page_number} out of range (1..{page_count}).",
                 )
             page = doc[page_number - 1]
-            text = (page.get_text("text") or "").strip()
+            text = sanitize_db_text(page.get_text("text") or "").strip()
             return text, page_count, is_page_image_based(text)
     except HTTPException:
         raise
@@ -132,8 +134,14 @@ def render_page_jpeg(
             scale = min(2.0, float(max_long_side) / long_side)
             pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
             if auto_grayscale and _is_effectively_grayscale(pix):
-                pix = pymupdf.Pixmap(pymupdf.csGRAY, pix)
-            return pix.tobytes("jpeg", jpg_quality=quality)
+                gray_pix = pymupdf.Pixmap(pymupdf.csGRAY, pix)
+                pix = None
+                pix = gray_pix
+            data = pix.tobytes("jpeg", jpg_quality=quality)
+            pix = None
+            page = None
+            gc.collect()
+            return data
     except HTTPException:
         raise
     except Exception as exc:
@@ -183,7 +191,7 @@ def sample_pdf_pages_for_profile(
             samples: list[dict[str, Any]] = []
             for pno in chosen:
                 page = doc[pno - 1]
-                raw = (page.get_text("text") or "").strip()
+                raw = sanitize_db_text(page.get_text("text") or "").strip()
                 rect = page.rect
                 long_side = max(rect.width, rect.height, 1.0)
                 scale = min(1.5, 640.0 / long_side)
@@ -208,8 +216,8 @@ def sample_pdf_pages_for_profile(
         raise HTTPException(status_code=500, detail=f"PDF sampling failed: {exc}") from exc
 
 
-def render_page_png(pdf_path: Path, page_number: int, dpi: int = 150) -> bytes:
-    """Backwards-compatible PNG renderer."""
+def render_page_png(pdf_path: Path, page_number: int, dpi: int = 150, max_long_side: int = 1920) -> bytes:
+    """Lossless single-page PNG renderer capped at max_long_side for crisp FFmpeg text encoding."""
     try:
         with pymupdf.open(str(pdf_path)) as doc:
             page_count = doc.page_count
@@ -219,8 +227,15 @@ def render_page_png(pdf_path: Path, page_number: int, dpi: int = 150) -> bytes:
                     detail=f"Page {page_number} out of range (1..{page_count}).",
                 )
             page = doc[page_number - 1]
-            pix = page.get_pixmap(dpi=dpi)
-            return pix.tobytes("png")
+            rect = page.rect
+            long_side = max(rect.width, rect.height, 1.0)
+            scale = min(max(1.0, float(dpi) / 72.0), float(max_long_side) / long_side)
+            pix = page.get_pixmap(matrix=pymupdf.Matrix(scale, scale), alpha=False)
+            data = pix.tobytes("png")
+            pix = None
+            page = None
+            gc.collect()
+            return data
     except HTTPException:
         raise
     except Exception as exc:

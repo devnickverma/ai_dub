@@ -129,6 +129,10 @@ export interface PdfProjectSummaryOut {
   file_size_bytes?: number | null;
   page_count: number;
   generated_pages_count: number;
+  scripts_done?: number;
+  audio_done?: number;
+  clips_done?: number;
+  total_pages?: number;
   queue_status?: string;
   queue_position?: number | null;
   progress_pct?: number;
@@ -216,6 +220,8 @@ export interface DocProfileSummaryOut {
 }
 
 export type DetailLevelOption = "concise" | "moderate" | "descriptive";
+export type VideoQualityOption = "draft" | "balanced" | "crisp" | "master";
+export type FramingModeOption = "auto" | "fit_page" | "16:9";
 
 export interface PdfJobStatusOut {
   project_id: string;
@@ -226,6 +232,9 @@ export interface PdfJobStatusOut {
   eta_seconds?: number | null;
   current_page: number;
   total_pages: number;
+  scripts_done?: number;
+  audio_done?: number;
+  clips_done?: number;
   start_page: number;
   end_page: number;
   percent: number;
@@ -235,6 +244,7 @@ export interface PdfJobStatusOut {
   video_duration_sec: number | null;
   video_updated_at: string | null;
   error: string | null;
+  failed_pages?: number[];
   doc_profile?: DocProfileSummaryOut | null;
   pages: PdfPageStatusOut[];
 }
@@ -247,44 +257,122 @@ export class ApiError extends Error {
   }
 }
 
-async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
-  let res: Response;
+export function isTransientNetworkError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === "AbortError") return true;
+  if (err instanceof ApiError && (err.status === 0 || err.status === 502 || err.status === 503 || err.status === 504)) {
+    return true;
+  }
+  if (err instanceof Error && /timed out|timeout|aborted|unreachable|gateway|disconnected|network/i.test(err.message)) {
+    return true;
+  }
+  return false;
+}
+
+export function formatUiError(err: unknown, fallback: string): string | null {
+  if (isTransientNetworkError(err)) return null;
+  if (err instanceof ApiError) return err.message || fallback;
+  return fallback;
+}
+
+export function sanitizeHttpErrorText(status: number, rawText: string, fallbackPrefix = "Request failed"): string {
+  const txt = (rawText || "").trim();
+  if (!txt) return `${fallbackPrefix} (${status})`;
+  if (/<(?:!doctype|html|head|body|title)\b/i.test(txt)) {
+    if (status === 502 || status === 503 || status === 504) return `HTTP ${status}`;
+    return `${fallbackPrefix} (HTTP ${status})`;
+  }
   try {
-    res = await fetch(path, {
-      ...init,
-      credentials: "include",
-      headers: {
-        "Content-Type": "application/json",
-        ...(init.headers || {}),
-      },
-    });
+    const data = JSON.parse(txt);
+    if (typeof data?.detail === "string") return data.detail;
+    if (Array.isArray(data?.detail) && data.detail[0]?.msg) return String(data.detail[0].msg);
   } catch {
-    throw new ApiError(503, "Service is temporarily unavailable. Reconnecting...");
+    // plain text error
+  }
+  return `${fallbackPrefix} (${status}): ${txt.slice(0, 200)}`;
+}
+
+const _inflightGets = new Map<string, Promise<unknown>>();
+const _getCache = new Map<string, { data: unknown; expiresAt: number }>();
+const GET_CACHE_TTL_MS = 1500;
+
+async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
+  const method = (init.method || "GET").toUpperCase();
+  if (method !== "GET") {
+    _getCache.clear();
   }
 
-  if (!res.ok) {
-    let detail = `Request failed (${res.status})`;
-    try {
-      const text = await res.text();
-      if (text) {
-        try {
-          const data = JSON.parse(text);
-          if (typeof data?.detail === "string") {
-            detail = data.detail;
-          } else if (Array.isArray(data?.detail) && data.detail[0]?.msg) {
-            detail = data.detail[0].msg;
-          }
-        } catch {
-          detail = `${detail}: ${text.slice(0, 200)}`;
-        }
-      }
-    } catch {
-      // ignore body read failure
+  const cacheable = method === "GET" && !init.signal;
+  if (cacheable) {
+    const cached = _getCache.get(path);
+    if (cached && cached.expiresAt > Date.now()) {
+      return cached.data as T;
     }
-    throw new ApiError(res.status, detail);
+    const inflight = _inflightGets.get(path);
+    if (inflight) {
+      return inflight as Promise<T>;
+    }
   }
 
-  return (await res.json()) as T;
+  const exec = (async (): Promise<T> => {
+    const timeoutMs = method === "GET" ? 15000 : 120000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    if (init.signal) {
+      if (init.signal.aborted) controller.abort();
+      else init.signal.addEventListener("abort", () => controller.abort(), { once: true });
+    }
+
+    let res: Response;
+    try {
+      res = await fetch(path, {
+        ...init,
+        signal: controller.signal,
+        credentials: "include",
+        headers: {
+          "Content-Type": "application/json",
+          ...(init.headers || {}),
+        },
+      });
+    } catch (err) {
+      if (typeof navigator !== "undefined" && !navigator.onLine) {
+        throw new ApiError(0, "");
+      }
+      if (err instanceof DOMException && err.name === "AbortError") {
+        throw new ApiError(504, "");
+      }
+      throw new ApiError(503, "");
+    } finally {
+      clearTimeout(timer);
+    }
+
+    if (!res.ok) {
+      let detail = `Request failed (${res.status})`;
+      try {
+        const text = await res.text();
+        if (text) {
+          detail = sanitizeHttpErrorText(res.status, text, "Request failed");
+        }
+      } catch {
+        // ignore body read failure
+      }
+      throw new ApiError(res.status, detail);
+    }
+
+    const parsed = (await res.json()) as T;
+    if (cacheable) {
+      _getCache.set(path, { data: parsed, expiresAt: Date.now() + GET_CACHE_TTL_MS });
+    }
+    return parsed;
+  })();
+
+  if (cacheable) {
+    _inflightGets.set(path, exec);
+    exec.then(
+      () => _inflightGets.delete(path),
+      () => _inflightGets.delete(path)
+    );
+  }
+  return exec;
 }
 
 export const api = {
@@ -334,8 +422,6 @@ export const api = {
 
   getVoicesCatalog: () => request<{ engines: VoiceCatalogEngineOut[] }>("/api/voices/catalog", { cache: "no-store" }),
 
-  getVoiceDemoUrl: (engine: string, voiceId: string) => `/api/voices/demo/${encodeURIComponent(engine)}/${encodeURIComponent(voiceId)}`,
-
   listPdfProjects: () => request<PdfProjectSummaryOut[]>("/api/pdf/projects", { cache: "no-store" }),
 
   getPdfProject: (projectId: string) =>
@@ -358,14 +444,7 @@ export const api = {
       let detail = `Upload failed (${res.status})`;
       try {
         const text = await res.text();
-        if (text) {
-          try {
-            const data = JSON.parse(text);
-            if (typeof data?.detail === "string") detail = data.detail;
-          } catch {
-            detail = `${detail}: ${text.slice(0, 200)}`;
-          }
-        }
+        if (text) detail = sanitizeHttpErrorText(res.status, text, "Upload failed");
       } catch {
         // ignore body read failure
       }
@@ -373,6 +452,12 @@ export const api = {
     }
     return (await res.json()) as PdfProjectSummaryOut;
   },
+
+  renamePdfProject: (projectId: string, title: string) =>
+    request<{ id: string; title: string }>(`/api/pdf/projects/${projectId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
 
   deletePdfProject: (projectId: string) =>
     request<{ deleted: boolean }>(`/api/pdf/projects/${projectId}`, { method: "DELETE" }),
@@ -440,16 +525,43 @@ export const api = {
       mode?: "auto" | "exact" | "clean" | "manga";
       doc_type?: DocTypeOption;
       detail_level?: DetailLevelOption;
+      quality?: VideoQualityOption;
+      framing?: FramingModeOption;
       skip_pages?: string;
       auto_skip_boilerplate?: boolean;
       include_subtitles?: boolean;
       custom_brief?: string;
       force_regenerate?: boolean;
+      retry_failed_only?: boolean;
     }
   ) =>
     request<PdfJobStatusOut>(`/api/pdf/projects/${projectId}/generate`, {
       method: "POST",
       body: JSON.stringify(payload),
+    }),
+
+  retryFailedPdfPages: (
+    projectId: string,
+    payload: {
+      start_page?: number;
+      end_page?: number;
+      voice_id?: string;
+      expressivity?: number | null;
+      speed?: number;
+      mode?: "auto" | "exact" | "clean" | "manga";
+      doc_type?: DocTypeOption;
+      detail_level?: DetailLevelOption;
+      quality?: VideoQualityOption;
+      framing?: FramingModeOption;
+      skip_pages?: string;
+      auto_skip_boilerplate?: boolean;
+      include_subtitles?: boolean;
+      custom_brief?: string;
+    } = {}
+  ) =>
+    request<PdfJobStatusOut>(`/api/pdf/projects/${projectId}/retry-failed`, {
+      method: "POST",
+      body: JSON.stringify({ ...payload, force_regenerate: false, retry_failed_only: true }),
     }),
 
   cancelPdfJob: (projectId: string) =>
@@ -508,8 +620,8 @@ export const api = {
     if (!res.ok) {
       let detail = `Upload failed (${res.status})`;
       try {
-        const j = await res.json();
-        if (j?.detail) detail = j.detail;
+        const text = await res.text();
+        if (text) detail = sanitizeHttpErrorText(res.status, text, "Upload failed");
       } catch {}
       throw new ApiError(res.status, detail);
     }
@@ -518,6 +630,12 @@ export const api = {
 
   getVideoProject: (projectId: string) =>
     request<VideoJobStatusOut>(`/api/video/projects/${projectId}`, { cache: "no-store" }),
+
+  renameVideoProject: (projectId: string, title: string) =>
+    request<{ id: string; title: string }>(`/api/video/projects/${projectId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ title }),
+    }),
 
   deleteVideoProject: (projectId: string) =>
     request<{ deleted: boolean }>(`/api/video/projects/${projectId}`, { method: "DELETE" }),
@@ -573,10 +691,85 @@ export const api = {
   getSourceVideoUrl: (projectId: string) => `/api/video/projects/${projectId}/source`,
 
   getVideoPosterUrl: (projectId: string) => `/api/video/projects/${projectId}/poster`,
+
+  transcribeVideoNova3: (projectId: string, diarize = true, language = "multi") =>
+    request<Nova3TranscriptOut>(
+      `/api/video/projects/${projectId}/transcribe?diarize=${diarize ? "true" : "false"}&language=${encodeURIComponent(language)}`,
+      { method: "POST" }
+    ),
+
+  getVideoTranscriptDownloadUrl: (projectId: string, fmt: "srt" | "vtt" | "txt") =>
+    `/api/video/projects/${projectId}/transcript/download?fmt=${fmt}`,
+
+  textToAudio: async (payload: {
+    text: string;
+    voice_id: string;
+    speed?: number;
+    expressivity?: number;
+    engine?: "aura-2" | "flux";
+    format?: "mp3" | "wav";
+  }): Promise<Blob> => {
+    const res = await fetch("/api/audio/tts", {
+      method: "POST",
+      credentials: "include",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let detail = `Audio generation failed (${res.status})`;
+      try {
+        const text = await res.text();
+        if (text) detail = sanitizeHttpErrorText(res.status, text, "Audio generation failed");
+      } catch {}
+      throw new ApiError(res.status, detail);
+    }
+    return res.blob();
+  },
+
+  audioToText: async (file: File, diarize = true, language = "multi"): Promise<Nova3TranscriptOut> => {
+    const form = new FormData();
+    form.append("file", file);
+    form.append("diarize", diarize ? "true" : "false");
+    form.append("language", language);
+    const headers = await getDirectUploadHeaders();
+    const res = await fetch(`${DIRECT_UPLOAD_BASE}/api/audio/stt`, {
+      method: "POST",
+      credentials: "include",
+      headers,
+      body: form,
+    });
+    if (!res.ok) {
+      let detail = `Transcription failed (${res.status})`;
+      try {
+        const text = await res.text();
+        if (text) detail = sanitizeHttpErrorText(res.status, text, "Transcription failed");
+      } catch {}
+      throw new ApiError(res.status, detail);
+    }
+    return res.json();
+  },
 };
 
 export type TargetLanguageOption = "EN" | "ZH" | "JA" | "ES" | "AR";
-export type DubTtsEngineOption = "cloud_deepgram" | "colab_indextts";
+export type DubTtsEngineOption = "colab_indextts";
+
+export interface Nova3UtteranceOut {
+  index?: number;
+  speaker?: string | number | null;
+  start: number;
+  end: number;
+  text: string;
+  language?: string | null;
+}
+
+export interface Nova3TranscriptOut {
+  transcript: string;
+  utterances: Nova3UtteranceOut[];
+  srt: string;
+  vtt: string;
+  txt: string;
+  timestamped_txt?: string;
+}
 
 export interface VideoProjectSummaryOut {
   id: string;

@@ -37,31 +37,31 @@ DOC_TYPE_PRESETS: dict[str, dict[str, Any]] = {
     "manga_comic": {
         "tone": "dramatic_cinematic",
         "reading_order": "rtl",
-        "suggested_expressivity": 0,
+        "suggested_expressivity": 1,
         "narration_rules": "Weave visual action, facial expressions, mood/SFX, and dialogue naturally; skip copyright/ISBN boilerplate.",
     },
     "fiction_storybook": {
         "tone": "warm_storytelling",
         "reading_order": "ltr",
-        "suggested_expressivity": 0,
+        "suggested_expressivity": 1,
         "narration_rules": "Warm immersive audiobook cadence with natural dialogue and scene-setting; skip legal/copyright pages.",
     },
     "educational_textbook": {
         "tone": "informative_engaging",
         "reading_order": "ltr",
-        "suggested_expressivity": -1,
+        "suggested_expressivity": 0,
         "narration_rules": "Clear teacher tone; explain diagrams and flowcharts visually; speak math formulas in plain English.",
     },
     "notes_study": {
         "tone": "concise_study",
         "reading_order": "ltr",
-        "suggested_expressivity": -1,
+        "suggested_expressivity": 0,
         "narration_rules": "Turn bullet fragments, arrows, and handwritten scans into clean flowing study recaps without guessing illegible words.",
     },
     "research_report": {
         "tone": "analytical_clear",
         "reading_order": "ltr",
-        "suggested_expressivity": -1,
+        "suggested_expressivity": 0,
         "narration_rules": "Lead with key takeaways; interpret charts and tables into spoken insights; skip DOI/copyright and pure reference dumps.",
     },
     "business_slides": {
@@ -73,7 +73,7 @@ DOC_TYPE_PRESETS: dict[str, dict[str, Any]] = {
     "qa_worksheet": {
         "tone": "quiz_interactive",
         "reading_order": "ltr",
-        "suggested_expressivity": -1,
+        "suggested_expressivity": 0,
         "narration_rules": "Read each question clearly, insert a {pause:{duration_ms:1000}} thinking pause, then state the answer calmly.",
     },
     "exact_verbatim": {
@@ -676,9 +676,9 @@ async def prepare_page_narration(
     }
     detail_ctx = (
         f"{detail_map.get(detail_level, detail_map['moderate'])}\n"
-        "VOICE & FLOW: Write like a calm, natural human narrator speaking out loud—use natural contractions ('it's', 'we're', 'don't', 'that's'), "
-        "warm conversational openers or gentle transitions where appropriate ('Now,', 'You know,', 'Look closely here,', 'And then,'—used lightly, never overdone), "
-        "and varied sentence length. Insert 1-3 {pause:{duration_ms:N}} markers MAX per page, placed ONLY at major sentence or scene transitions (never mid-sentence or right after a comma).\n"
+        "VOICE & FLOW: Write like a calm, natural human narrator speaking out loud—use natural contractions ('it's', 'we're', 'don't', 'that's') and varied sentence length. "
+        "NEVER start pages with repetitive filler openers ('Now,', 'You know,', 'Look closely here,', 'Now, stepping into...'). Jump straight into the scene or concept. "
+        "Insert 1-3 {pause:{duration_ms:N}} markers MAX per page, placed ONLY at major sentence or scene transitions (never mid-sentence or right after a comma).\n"
         if eff_type != "exact_verbatim"
         else ""
     )
@@ -690,7 +690,7 @@ async def prepare_page_narration(
     if has_user_instruction:
         skip_rule = "If the user instruction asks to skip unnecessary info and move on, output a brief 1-line natural bridge instead of SKIP_PAGE."
     elif allow_auto_skip:
-        skip_rule = "If this page is purely copyright/legal fine print, publisher addresses, ISBN/barcode, blank art, or pure credit/bibliography dump, reply with exactly: SKIP_PAGE"
+        skip_rule = "If this page is purely copyright/legal fine print, publisher addresses, ISBN/barcode, blank art, or pure title/credit/bibliography dump, reply with exactly: SKIP_PAGE"
     else:
         skip_rule = "NEVER reply SKIP_PAGE. Narrate every page cleanly—including abstracts, tables, charts, diagrams, conclusions, and references—using the visible text or visual layout."
 
@@ -707,7 +707,7 @@ async def prepare_page_narration(
             "  1) Visual action (movement, posture, framing, body language)\n"
             "  2) Emotion & expressions (wide eyes, trembling hands, clenched jaw, tears, shock, determination)\n"
             "  3) Setting, mood & SFX (weather, shadows, impact lines, dramatic sound effects)\n"
-            "  4) Dialogue voiced inside the flow with matching dramatic tone.\n"
+            "  4) Role-tagged dialogue & inner thought: explicitly separate narrator framing from character speech or thought (e.g., \"Narrator: ...\", \"Tanjiro thinks: ...\", \"Tanjiro says: ...\", or natural \"Tanjiro thinks, ...\"), and insert a {pause:{duration_ms:700}} beat between major dialogue or scene transitions.\n"
             f"{grounding_rule}"
             f"- {cover_rule}For author notes/TOC/bonus sketch pages: 1 crisp sentence max.\n"
             f"- {skip_rule}\n"

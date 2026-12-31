@@ -80,6 +80,20 @@ def stream_upload_to_file(
         raise
 
 
+def dir_size_bytes(path: Path) -> int:
+    """Return total byte size of all files under a directory."""
+    if not path.is_dir():
+        return 0
+    total = 0
+    for fp in path.rglob("*"):
+        if fp.is_file():
+            try:
+                total += fp.stat().st_size
+            except OSError:
+                pass
+    return total
+
+
 def cleanup_pdf_scratch(user_id: str, project_id: str) -> None:
     """Remove temporary PDF work and preview directories after job completion or failure."""
     try:
@@ -95,6 +109,47 @@ def cleanup_pdf_scratch(user_id: str, project_id: str) -> None:
         pass
 
 
+def cleanup_pdf_clips(user_id: str, project_id: str) -> None:
+    """Remove intermediate per-page MP4 clips after final.mp4 concatenation."""
+    try:
+        uid = _validate_uuid(user_id, "user")
+        pid = _validate_uuid(project_id, "project")
+        root = _storage_root()
+        clips_dir = _safe_join(root, "users", uid, "projects", pid, "clips")
+        if clips_dir.is_dir():
+            shutil.rmtree(clips_dir, ignore_errors=True)
+    except Exception:
+        pass
+
+
+def cleanup_stale_temp_dirs(max_age_seconds: int = 3600) -> int:
+    """Remove stale work/previews directories older than max_age_seconds on startup."""
+    import time as _time
+
+    removed = 0
+    try:
+        root = _storage_root()
+        users_dir = root / "users"
+        if not users_dir.is_dir():
+            return 0
+        cutoff = _time.time() - max(60, int(max_age_seconds))
+        for proj_dir in users_dir.glob("*/projects/*"):
+            if not proj_dir.is_dir():
+                continue
+            for sub in ("work", "previews"):
+                d = proj_dir / sub
+                if d.is_dir():
+                    try:
+                        if d.stat().st_mtime < cutoff:
+                            shutil.rmtree(d, ignore_errors=True)
+                            removed += 1
+                    except OSError:
+                        pass
+    except Exception:
+        pass
+    return removed
+
+
 def get_pdf_path(user_id: str, project_id: str) -> Path:
     """Resolve and verify the stored PDF path for a user's project."""
     uid = _validate_uuid(user_id, "user")
@@ -106,8 +161,14 @@ def get_pdf_path(user_id: str, project_id: str) -> Path:
     return path
 
 
-def save_page_audio(user_id: str, project_id: str, page_number: int, wav_bytes: bytes) -> str:
-    """Persist synthesized page WAV audio and return relative storage key."""
+def save_page_audio(
+    user_id: str,
+    project_id: str,
+    page_number: int,
+    wav_bytes: bytes,
+    content_hash: Optional[str] = None,
+) -> str:
+    """Persist synthesized page WAV audio (and optional hash sidecar) and return relative storage key."""
     if page_number < 1:
         raise HTTPException(status_code=400, detail="Page number must be >= 1.")
     proj_dir = _project_dir(user_id, project_id)
@@ -115,8 +176,34 @@ def save_page_audio(user_id: str, project_id: str, page_number: int, wav_bytes: 
     audio_dir.mkdir(parents=True, exist_ok=True)
     dest = _safe_join(audio_dir, f"page_{page_number:04d}.wav")
     dest.write_bytes(wav_bytes)
+    if content_hash:
+        hash_file = _safe_join(audio_dir, f"page_{page_number:04d}.sha256")
+        hash_file.write_text(content_hash.strip(), encoding="utf-8")
     root = _storage_root()
     return dest.relative_to(root).as_posix()
+
+
+def get_cached_page_audio_by_hash(
+    user_id: str,
+    project_id: str,
+    page_number: int,
+    content_hash: str,
+) -> Optional[Path]:
+    """Return cached page WAV path only when its .sha256 sidecar matches content_hash."""
+    if page_number < 1 or not content_hash:
+        return None
+    try:
+        uid = _validate_uuid(user_id, "user")
+        pid = _validate_uuid(project_id, "project")
+        root = _storage_root()
+        wav_path = _safe_join(root, "users", uid, "projects", pid, "audio", f"page_{page_number:04d}.wav")
+        hash_path = _safe_join(root, "users", uid, "projects", pid, "audio", f"page_{page_number:04d}.sha256")
+        if wav_path.is_file() and hash_path.is_file():
+            if hash_path.read_text(encoding="utf-8").strip() == content_hash.strip():
+                return wav_path
+    except Exception:
+        pass
+    return None
 
 
 def get_audio_path(user_id: str, project_id: str, page_number: int) -> Path:
@@ -309,3 +396,97 @@ def load_video_meta(user_id: str, project_id: str) -> Optional[dict[str, Any]]:
         return data if isinstance(data, dict) else None
     except Exception:
         return None
+
+
+def compute_file_sha256(path: Path) -> str:
+    """Stream-compute SHA-256 hex digest of a file without loading it all into RAM."""
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        while True:
+            chunk = fh.read(65536)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def get_cached_script_by_hash(
+    user_id: str,
+    project_id: str,
+    page_number: int,
+    script_hash: str,
+) -> Optional[dict[str, Any]]:
+    """Return cached Gemini script payload for (page_number, script_hash) if present."""
+    if page_number < 1 or not script_hash:
+        return None
+    try:
+        proj_dir = _project_dir(user_id, project_id)
+        cache_file = _safe_join(proj_dir, "script_cache", f"page_{page_number:04d}_{script_hash[:16]}.json")
+        if cache_file.is_file():
+            data = json.loads(cache_file.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def save_cached_script_by_hash(
+    user_id: str,
+    project_id: str,
+    page_number: int,
+    script_hash: str,
+    payload: dict[str, Any],
+) -> None:
+    """Persist Gemini script payload keyed by (page_number, script_hash)."""
+    if page_number < 1 or not script_hash:
+        return
+    try:
+        proj_dir = _project_dir(user_id, project_id)
+        cache_dir = _safe_join(proj_dir, "script_cache")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cache_file = _safe_join(cache_dir, f"page_{page_number:04d}_{script_hash[:16]}.json")
+        cache_file.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    except Exception:
+        pass
+
+
+def get_cached_clip_by_hash(
+    user_id: str,
+    project_id: str,
+    page_number: int,
+    clip_hash: str,
+) -> Optional[Path]:
+    """Return cached page MP4 clip path matching (page_number, clip_hash) if present."""
+    if page_number < 1 or not clip_hash:
+        return None
+    try:
+        proj_dir = _project_dir(user_id, project_id)
+        cache_file = _safe_join(proj_dir, "clip_cache", f"page_{page_number:04d}_{clip_hash[:16]}.mp4")
+        if cache_file.is_file() and cache_file.stat().st_size > 256:
+            return cache_file
+    except Exception:
+        pass
+    return None
+
+
+def save_cached_clip_by_hash(
+    user_id: str,
+    project_id: str,
+    page_number: int,
+    clip_hash: str,
+    clip_path: Path,
+) -> None:
+    """Copy a rendered page MP4 clip into persistent clip_cache for instant re-runs."""
+    if page_number < 1 or not clip_hash or not clip_path.is_file():
+        return
+    try:
+        proj_dir = _project_dir(user_id, project_id)
+        cache_dir = _safe_join(proj_dir, "clip_cache")
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        dest = _safe_join(cache_dir, f"page_{page_number:04d}_{clip_hash[:16]}.mp4")
+        shutil.copy2(str(clip_path), str(dest))
+    except Exception:
+        pass

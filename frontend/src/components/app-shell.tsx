@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect } from "react";
+import React, { useEffect, useRef } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import {
@@ -12,46 +12,59 @@ import {
   KeyRound,
   LayoutDashboard,
   LogOut,
+  Mic,
   ShieldCheck,
-  WifiOff,
+  Sparkles,
+  Volume2,
 } from "lucide-react";
 import { useAuth } from "@/components/auth-provider";
+import { ThemeToggle } from "@/components/theme-provider";
 
 const NAV_ITEMS = [
-  { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard },
-  { href: "/library", label: "Library", icon: FolderOpen },
-  { href: "/studio/pdf", label: "PDF Narration", icon: BookOpen },
-  { href: "/studio/video", label: "Video Dubbing", icon: Film },
-  { href: "/usage", label: "Usage", icon: BarChart3 },
-  { href: "/settings", label: "API Keys & Setup", icon: KeyRound },
+  { href: "/dashboard", label: "Dashboard", icon: LayoutDashboard, accent: "bg-indigo-400" },
+  { href: "/library", label: "Library", icon: FolderOpen, accent: "bg-sky-400" },
+  { href: "/studio/pdf", label: "PDF Narration", icon: BookOpen, accent: "bg-violet-400" },
+  { href: "/studio/video", label: "Video Dubbing", icon: Film, accent: "bg-cyan-400" },
+  { href: "/studio/tts", label: "Text to Speech", icon: Volume2, accent: "bg-fuchsia-400" },
+  { href: "/studio/stt", label: "Speech to Text", icon: Mic, accent: "bg-emerald-400" },
+  { href: "/studio/voices", label: "Voice Demos", icon: Sparkles, accent: "bg-amber-400" },
+  { href: "/usage", label: "Usage", icon: BarChart3, accent: "bg-indigo-400" },
+  { href: "/settings", label: "API Keys & Setup", icon: KeyRound, accent: "bg-indigo-400" },
 ];
 
 export function AppShell({ children }: { children: React.ReactNode }) {
-  const { user, loading, apiOnline, cloudAiReady, voiceCloningReady, logout } = useAuth();
+  const { user, loading, cloudAiReady, voiceCloningReady, logout } = useAuth();
   const pathname = usePathname();
   const router = useRouter();
+  const loggingOutRef = useRef(false);
 
   useEffect(() => {
-    if (!loading && !user) {
+    if (!loading && !user && !loggingOutRef.current) {
       router.replace("/login");
     }
   }, [loading, user, router]);
 
   if (loading || !user) {
     return (
-      <div className="min-h-screen bg-[#030508] flex items-center justify-center text-sm font-mono text-slate-400">
+      <div className="min-h-screen bg-[var(--canvas)] flex items-center justify-center text-sm font-mono text-[var(--text-muted)]">
         Verifying studio session...
       </div>
     );
   }
 
   return (
-    <div className="min-h-screen text-slate-100 flex">
-      <aside className="w-60 border-r border-white/10 bg-black/55 backdrop-blur-xl flex flex-col shrink-0">
-        <div className="h-14 px-4 border-b border-white/10 flex items-center gap-2.5">
-          <span className="w-2.5 h-2.5 rounded-full bg-sky-400 shadow-[0_0_10px_rgba(56,189,248,0.6)] shrink-0" />
-          <Link href="/" className="font-semibold text-sm tracking-tight text-white truncate">
-            AI Audio Studio
+    <div className="min-h-screen bg-[var(--canvas)] text-[var(--text-primary)] flex">
+      <aside className="w-60 border-r border-[var(--border-hairline)] bg-[var(--surface)]/80 backdrop-blur-xl flex flex-col shrink-0">
+        <div className="h-14 px-4 border-b border-[var(--border-hairline)] flex items-center">
+          <Link href="/dashboard" className="inline-flex items-center gap-2.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] rounded">
+            <img
+              src="/brand/ai-dub-logo.png"
+              alt="AI Dub"
+              className="h-9 w-9 object-contain"
+            />
+            <span className="text-base font-bold tracking-tight bg-gradient-to-r from-indigo-400 via-violet-400 to-cyan-400 bg-clip-text text-transparent">
+              AI Dub
+            </span>
           </Link>
         </div>
 
@@ -63,13 +76,19 @@ export function AppShell({ children }: { children: React.ReactNode }) {
               <Link
                 key={item.href}
                 href={item.href}
-                className={`flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition ${
+                className={`relative flex items-center gap-2.5 px-3 py-2 rounded-lg text-xs font-medium transition focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)] ${
                   active
-                    ? "bg-sky-500/15 text-sky-300 border border-sky-400/30 shadow-sm"
-                    : "text-slate-400 hover:text-white hover:bg-white/5 border border-transparent"
+                    ? "bg-[var(--surface-2)] text-[var(--text-primary)] border border-[var(--border-hairline)]"
+                    : "text-[var(--text-muted)] hover:text-[var(--text-primary)] hover:bg-[var(--surface-2)]/70 border border-transparent"
                 }`}
               >
-                <Icon className="w-4 h-4 shrink-0" />
+                {active && (
+                  <span
+                    aria-hidden="true"
+                    className={`absolute left-0 top-1.5 bottom-1.5 w-[3px] rounded-r-full ${item.accent}`}
+                  />
+                )}
+                <Icon className={`w-4 h-4 shrink-0 ${active ? "text-[var(--accent)]" : ""}`} />
                 <span>{item.label}</span>
               </Link>
             );
@@ -78,20 +97,11 @@ export function AppShell({ children }: { children: React.ReactNode }) {
       </aside>
 
       <div className="flex-1 flex flex-col min-w-0">
-        {!apiOnline && (
-          <div className="bg-amber-950/70 backdrop-blur-md border-b border-amber-800/70 px-6 py-2 flex items-center gap-2 text-xs text-amber-200">
-            <WifiOff className="w-3.5 h-3.5 shrink-0" />
-            <span>Connection temporarily unavailable. Reconnecting...</span>
-          </div>
-        )}
-
-        <header className="h-14 border-b border-white/10 bg-black/40 backdrop-blur-xl px-6 flex items-center justify-between gap-4 shrink-0">
-          <div className="flex items-center gap-2.5">
+        <header className="h-14 border-b border-[var(--border-hairline)] bg-[var(--surface)] px-6 flex items-center justify-between gap-4 shrink-0">
+          <div className="flex items-center gap-2">
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono border ${
-                cloudAiReady
-                  ? "bg-emerald-950/60 border-emerald-800 text-emerald-300"
-                  : "bg-amber-950/60 border-amber-800 text-amber-300"
+                cloudAiReady ? "pill-ready" : "pill-failed"
               }`}
             >
               <ShieldCheck className="w-3 h-3" />
@@ -101,8 +111,8 @@ export function AppShell({ children }: { children: React.ReactNode }) {
             <span
               className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-mono border ${
                 voiceCloningReady
-                  ? "bg-emerald-950/60 border-emerald-800 text-emerald-300"
-                  : "bg-slate-900 border-slate-700 text-slate-400"
+                  ? "pill-active"
+                  : "bg-[var(--surface-2)] border-[var(--border-hairline)] text-[var(--text-muted)]"
               }`}
             >
               <Cpu className="w-3 h-3" />
@@ -111,15 +121,17 @@ export function AppShell({ children }: { children: React.ReactNode }) {
           </div>
 
           <div className="flex items-center gap-3">
-            <span className="px-2.5 py-1 rounded bg-[#0b0f17] border border-slate-800 text-xs font-mono text-slate-300">
+            <ThemeToggle />
+            <span className="px-2.5 py-1 rounded bg-[var(--surface-2)] border border-[var(--border-hairline)] text-xs font-mono text-[var(--text-primary)]">
               {user.username}
             </span>
             <button
               onClick={async () => {
+                loggingOutRef.current = true;
                 await logout();
-                router.push("/login");
+                router.replace("/");
               }}
-              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-slate-800 hover:border-slate-700 text-xs text-slate-400 hover:text-slate-100 transition"
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded border border-[var(--border-hairline)] hover:bg-[var(--surface-2)] text-xs text-[var(--text-muted)] hover:text-[var(--text-primary)] transition"
             >
               <LogOut className="w-3.5 h-3.5" />
               Logout

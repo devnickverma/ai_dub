@@ -32,7 +32,18 @@ class Settings(BaseSettings):
     COOKIE_SECURE: bool = False
     STORAGE_DIR: str = "storage"
     MAX_PDF_UPLOAD_MB: int = 50
+    DEEPGRAM_TTS_CONCURRENCY: int = 8
+    DEEPGRAM_REGION: str = "global"
+    DEMO_LOCAL_MODE: bool = False
+    USE_LOCAL_SQLITE: bool = False
+    LOCAL_DEMO_QUALITY: bool = False
+    LOCAL_DB_FALLBACK: bool = False
+    LOCAL_SQLITE_PATH: str = "ai_dub.db"
+    LOCAL_FFMPEG_WORKERS: int = 2
     LOCAL_MODELS_DIR: str = r"D:\ai_dub_models"
+    SPEAKER_EMBEDDING_ONNX_PATH: str = ""
+    USE_VOICE_REGISTRY: bool = True
+    USE_DEEPGRAM_SEED_AUDIO: bool = False
 
     # Optional R2 / S3-compatible object storage (for persistent cloud media)
     OBJECT_STORAGE_ENDPOINT: str = ""
@@ -52,7 +63,27 @@ class Settings(BaseSettings):
 
     @property
     def effective_database_url(self) -> str:
+        if self.DEMO_LOCAL_MODE or self.USE_LOCAL_SQLITE:
+            sqlite_cfg = Path(self.LOCAL_SQLITE_PATH or "ai_dub.db")
+            sqlite_path = sqlite_cfg if sqlite_cfg.is_absolute() else (BACKEND_ROOT / sqlite_cfg)
+            sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+            return f"sqlite:///{sqlite_path.as_posix()}"
         return normalize_db_url(self.DATABASE_URL)
+
+    @property
+    def is_local_demo_mode(self) -> bool:
+        return bool(self.DEMO_LOCAL_MODE or self.LOCAL_DEMO_QUALITY)
+
+    @property
+    def effective_ffmpeg_workers(self) -> int:
+        if self.is_local_demo_mode:
+            return max(1, min(4, int(self.LOCAL_FFMPEG_WORKERS or 2)))
+        return 1
+
+    @property
+    def effective_deepgram_tts_concurrency(self) -> int:
+        cap = 15 if (self.is_local_demo_mode or (self.DEEPGRAM_REGION or "global").strip().lower() == "global") else 4
+        return max(1, min(cap, int(self.DEEPGRAM_TTS_CONCURRENCY or 8)))
 
     @property
     def effective_jwt_secret(self) -> str:

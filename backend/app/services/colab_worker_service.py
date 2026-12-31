@@ -44,7 +44,7 @@ async def check_worker_health(worker_url: str, worker_token: str) -> dict[str, A
         async with httpx.AsyncClient(timeout=5.0) as client:
             resp = await client.get(
                 f"{safe_url.rstrip('/')}/health",
-                headers={"Authorization": f"Bearer {token}"},
+                headers={"Authorization": f"Bearer {token}", "User-Agent": "ai-dub-backend/1.0"},
             )
     except httpx.TimeoutException as exc:
         raise HTTPException(status_code=504, detail="Colab worker timed out after 5s.") from exc
@@ -73,14 +73,48 @@ async def check_worker_health(worker_url: str, worker_token: str) -> dict[str, A
     }
 
 
+async def upload_reference_wav(
+    worker_url: str,
+    worker_token: str,
+    speaker_wav_bytes: bytes,
+) -> Optional[str]:
+    """Upload a speaker reference WAV once to Colab /refs/upload and return its ref_hash if supported."""
+    if not speaker_wav_bytes:
+        return None
+    safe_url = validate_worker_url(worker_url)
+    token = (worker_token or "").strip()
+    if not token:
+        return None
+    norm_ref = await asyncio.to_thread(_normalize_ref_wav_24k_mono, speaker_wav_bytes)
+    try:
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            resp = await client.post(
+                f"{safe_url.rstrip('/')}/refs/upload",
+                headers={"Authorization": f"Bearer {token}", "User-Agent": "ai-dub-backend/1.0"},
+                files={"speaker_wav": ("ref.wav", norm_ref, "audio/wav")},
+            )
+        if resp.status_code == 200:
+            data = resp.json()
+            ref_hash = str(data.get("ref_hash") or "").strip()
+            return ref_hash or None
+    except Exception:
+        pass
+    return None
+
+
 async def synthesize_indextts(
     worker_url: str,
     worker_token: str,
     text: str,
     lang: str = "EN",
     speaker_wav_bytes: Optional[bytes] = None,
-    emo_alpha: float = 0.6,
+    emo_alpha: float = 0.55,
     duration_factor: float = 1.0,
+    speaker_ref_hash: Optional[str] = None,
+    speaker_gender: Optional[str] = None,
+    speaker_index: int = 0,
+    emo_audio_bytes: Optional[bytes] = None,
+    emo_text: Optional[str] = None,
 ) -> tuple[bytes, float]:
     """Synthesize speech via user's Colab IndexTTS-2.5 worker with retries and WAV normalization."""
     safe_url = validate_worker_url(worker_url)
@@ -99,26 +133,47 @@ async def synthesize_indextts(
             detail=f"IndexTTS-2.5 supports EN, ZH, JA, ES, AR (got '{lang_code}').",
         )
 
-    form_data = {
+    form_data: dict[str, str] = {
         "text": clean_text,
         "lang": lang_code,
         "emo_alpha": str(max(0.0, min(1.0, float(emo_alpha)))),
         "duration_factor": str(max(0.7, min(1.4, float(duration_factor)))),
+        "speaker_index": str(max(0, int(speaker_index))),
     }
+    if speaker_gender:
+        form_data["speaker_gender"] = speaker_gender
+    if speaker_ref_hash:
+        form_data["speaker_ref_hash"] = speaker_ref_hash
+    if emo_text and emo_text.strip():
+        form_data["emo_text"] = emo_text.strip()[:120]
 
-    norm_ref = await asyncio.to_thread(_normalize_ref_wav_24k_mono, speaker_wav_bytes) if speaker_wav_bytes else None
+    norm_ref = (
+        None
+        if speaker_ref_hash
+        else (await asyncio.to_thread(_normalize_ref_wav_24k_mono, speaker_wav_bytes) if speaker_wav_bytes else None)
+    )
+    norm_emo = (
+        await asyncio.to_thread(_normalize_ref_wav_24k_mono, emo_audio_bytes)
+        if emo_audio_bytes and len(emo_audio_bytes) > 1000
+        else None
+    )
 
     resp: Optional[httpx.Response] = None
     last_exc: Optional[Exception] = None
     for attempt in range(3):
         if attempt > 0:
             await asyncio.sleep(1.0 * (2 ** (attempt - 1)))
-        files = {"speaker_wav": ("ref.wav", norm_ref, "audio/wav")} if norm_ref else None
+        files_dict: dict[str, tuple[str, bytes, str]] = {}
+        if norm_ref:
+            files_dict["speaker_wav"] = ("ref.wav", norm_ref, "audio/wav")
+        if norm_emo:
+            files_dict["emo_audio"] = ("emo.wav", norm_emo, "audio/wav")
+        files = files_dict or None
         try:
             async with httpx.AsyncClient(timeout=90.0) as client:
                 resp = await client.post(
                     f"{safe_url.rstrip('/')}/synthesize",
-                    headers={"Authorization": f"Bearer {token}"},
+                    headers={"Authorization": f"Bearer {token}", "User-Agent": "ai-dub-backend/1.0"},
                     data=form_data,
                     files=files,
                 )
@@ -174,4 +229,8 @@ async def synthesize_indextts(
             detail=f"Colab GPU worker synthesis failed (HTTP {resp.status_code}): {err_text}",
         )
 
+    hdrs = getattr(resp, "headers", None) or {}
+    emo_hdr = hdrs.get("x-dub-emo-applied")
+    if emo_hdr is not None:
+        print(f"[COLAB_WORKER] synth ok emo_applied={emo_hdr} ref={hdrs.get('x-dub-ref-hash', '')}", flush=True)
     return ensure_wav_bytes(resp.content)

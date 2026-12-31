@@ -6,7 +6,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field
 
 TargetLanguageOption = Literal["EN", "ZH", "JA", "ES", "AR"]
-DubTtsEngineOption = Literal["cloud_deepgram", "colab_indextts"]
+DubTtsEngineOption = Literal["colab_indextts"]
 
 
 class VideoProjectSummaryOut(BaseModel):
@@ -16,7 +16,7 @@ class VideoProjectSummaryOut(BaseModel):
     description: Optional[str] = None
     file_size_bytes: Optional[int] = None
     target_language: str = "EN"
-    tts_engine: str = "cloud_deepgram"
+    tts_engine: str = "colab_indextts"
     duration_sec: Optional[float] = None
     width: Optional[int] = None
     height: Optional[int] = None
@@ -31,6 +31,17 @@ class VideoProjectSummaryOut(BaseModel):
     eta_seconds: Optional[int] = None
     error: Optional[str] = None
     created_at: datetime
+
+
+class RenameVideoProjectRequest(BaseModel):
+    model_config = {"str_strip_whitespace": True, "extra": "forbid"}
+
+    title: str = Field(min_length=1, max_length=255)
+
+
+class VideoProjectRenameOut(BaseModel):
+    id: str
+    title: str
 
 
 class SpeakerProfileOut(BaseModel):
@@ -63,7 +74,7 @@ class VideoSegmentOut(BaseModel):
 
 class GenerateDubRequest(BaseModel):
     target_language: TargetLanguageOption = "EN"
-    tts_engine: DubTtsEngineOption = "cloud_deepgram"
+    tts_engine: DubTtsEngineOption = "colab_indextts"
     bg_volume: float = Field(default=0.12, ge=0.0, le=0.25)
     tone_brief: Optional[str] = Field(default=None, max_length=400)
     include_subtitles: bool = True

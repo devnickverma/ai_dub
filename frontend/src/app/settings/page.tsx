@@ -80,23 +80,48 @@ export default function SettingsPage() {
     }
   }
 
+  const canTestWorker = Boolean(
+    (workerUrlInput.trim() && workerTokenInput.trim()) ||
+      (status?.indextts_configured && !workerUrlInput.trim() && !workerTokenInput.trim())
+  );
+  const canSaveWorker = Boolean(
+    workerUrlInput.trim().startsWith("https://") && workerTokenInput.trim()
+  );
+
   async function saveWorker() {
     setBanner(null);
+    setWorkerTest(null);
+    const url = workerUrlInput.trim();
+    const tok = workerTokenInput.trim();
+    if (!url || !url.startsWith("https://")) {
+      setBanner({ type: "err", msg: "Enter a valid https:// Cloud GPU Connection URL." });
+      return;
+    }
+    if (!tok) {
+      setBanner({ type: "err", msg: "Access Token is required before saving the Cloud GPU connection." });
+      return;
+    }
     setBusy("worker-save");
     try {
-      const payload: { indextts_url?: string; indextts_token?: string } = {
-        indextts_url: workerUrlInput.trim(),
-      };
-      if (workerTokenInput.trim()) {
-        payload.indextts_token = workerTokenInput.trim();
+      const testRes = await api.testIndexTtsWorker({
+        indextts_url: url,
+        indextts_token: tok,
+      });
+      setWorkerTest(testRes);
+      if (!testRes.reachable) {
+        setBanner({ type: "err", msg: `Connection test failed (${testRes.detail}). Not saved.` });
+        return;
       }
-      const updated = await api.updateIntegrations(payload);
+      const updated = await api.updateIntegrations({
+        indextts_url: url,
+        indextts_token: tok,
+      });
       setStatus(updated);
       setWorkerTokenInput("");
       await refreshUser();
-      setBanner({ type: "ok", msg: "Cloud GPU connection saved." });
+      setBanner({ type: "ok", msg: "Cloud GPU connection verified and saved." });
     } catch (e) {
-      setBanner({ type: "err", msg: e instanceof ApiError ? e.message : "Failed to save connection URL." });
+      setBanner({ type: "err", msg: e instanceof ApiError ? e.message : "Failed to verify/save connection URL." });
     } finally {
       setBusy(null);
     }
@@ -105,11 +130,21 @@ export default function SettingsPage() {
   async function testWorker() {
     setBanner(null);
     setWorkerTest(null);
+    const url = workerUrlInput.trim();
+    const tok = workerTokenInput.trim();
+    if (!status?.indextts_configured && (!url || !tok)) {
+      setBanner({ type: "err", msg: "Both Cloud GPU Connection URL and Access Token are required to test." });
+      return;
+    }
+    if (url && !url.startsWith("https://")) {
+      setBanner({ type: "err", msg: "Cloud GPU Connection URL must start with https://." });
+      return;
+    }
     setBusy("worker-test");
     try {
       const res = await api.testIndexTtsWorker({
-        indextts_url: workerUrlInput.trim() || undefined,
-        indextts_token: workerTokenInput.trim() || undefined,
+        indextts_url: url || undefined,
+        indextts_token: tok || undefined,
       });
       setWorkerTest(res);
     } catch (e) {
@@ -171,7 +206,7 @@ export default function SettingsPage() {
             <div className="flex items-center gap-2">
               <button
                 onClick={() => saveKey("gemini")}
-                disabled={busy === "gemini"}
+                disabled={busy === "gemini" || !geminiInput.trim()}
                 className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 transition"
               >
                 {busy === "gemini" ? "Saving..." : "Save Key"}
@@ -217,7 +252,7 @@ export default function SettingsPage() {
             <div className="flex items-center gap-2">
               <button
                 onClick={() => saveKey("deepgram")}
-                disabled={busy === "deepgram"}
+                disabled={busy === "deepgram" || !deepgramInput.trim()}
                 className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 transition"
               >
                 {busy === "deepgram" ? "Saving..." : "Save Key"}
@@ -279,14 +314,14 @@ export default function SettingsPage() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={saveWorker}
-              disabled={busy === "worker-save"}
+              disabled={busy === "worker-save" || !canSaveWorker}
               className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-semibold disabled:opacity-50 transition"
             >
-              {busy === "worker-save" ? "Saving..." : "Save Connection"}
+              {busy === "worker-save" ? "Testing & Saving..." : "Save Connection"}
             </button>
             <button
               onClick={testWorker}
-              disabled={busy === "worker-test"}
+              disabled={busy === "worker-test" || !canTestWorker}
               className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-lg border border-slate-700 bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-medium disabled:opacity-50 transition"
             >
               <Wifi className="w-3.5 h-3.5" />

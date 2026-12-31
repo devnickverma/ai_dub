@@ -89,21 +89,22 @@ def write_ass_file(
     play_res_y: int = 720,
 ) -> Path:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    fontsize = max(20, int(round(play_res_y * 0.040)))
-    margin_v = max(18, int(round(play_res_y * 0.038)))
+    fontsize = max(22, min(44, int(round(min(play_res_x * 0.038, play_res_y * 0.030)))))
+    margin_h = max(48, int(round(play_res_x * 0.06)))
+    margin_v = max(24, int(round(play_res_y * 0.036)))
     header = (
         "[Script Info]\n"
         "ScriptType: v4.00+\n"
         f"PlayResX: {play_res_x}\n"
         f"PlayResY: {play_res_y}\n"
-        "WrapStyle: 2\n"
+        "WrapStyle: 1\n"
         "ScaledBorderAndShadow: yes\n\n"
         "[V4+ Styles]\n"
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: Default,Arial,{fontsize},&H00FFFFFF,&H000000FF,&H40000000,&H88000000,"
-        f"0,0,0,0,100,100,0,0,4,1.5,0,2,36,36,{margin_v},1\n\n"
+        f"Style: Default,Arial,{fontsize},&H00FFFFFF,&H000000FF,&H00000000,&H80000000,"
+        f"1,0,0,0,100,100,0,0,1,2.5,1.2,2,{margin_h},{margin_h},{margin_v},1\n\n"
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
@@ -125,6 +126,13 @@ def write_vtt_file(cues: list[dict[str, Any]], out_path: Path) -> Path:
 
 
 def ffmpeg_ass_filter(ass_path: Path) -> str:
-    """Return FFmpeg-safe ass='...' filter string for Windows and POSIX paths."""
-    escaped = str(ass_path.resolve()).replace("\\", "/").replace(":", "\\:")
-    return f"ass='{escaped}'"
+    """Return FFmpeg-safe ass=filename='...' filter string for Windows and POSIX paths."""
+    raw = str(ass_path.resolve()).replace("\\", "/")
+    escaped = (
+        raw.replace(":", "\\:")
+        .replace("'", "\\'")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace(",", "\\,")
+    )
+    return f"ass=filename='{escaped}'"

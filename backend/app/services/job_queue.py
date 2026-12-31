@@ -10,6 +10,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable, Literal, Optional
 
+from app.core.database import sanitize_db_text
+
 JobType = Literal["pdf", "video"]
 QueueState = Literal["pending", "processing", "completed", "cancelled", "failed"]
 
@@ -161,29 +163,37 @@ class SharedJobQueue:
                         entry.eta_seconds = 0
                     else:
                         entry.status = "failed"
-                        entry.error = str(exc)
+                        entry.error = sanitize_db_text(str(exc))
                         entry.eta_seconds = 0
             finally:
                 with self._lock:
                     if self._active is entry:
                         self._active = None
 
-    def update_progress(self, project_id: str, progress_pct: int, stage_label: str) -> None:
+    def update_progress(
+        self,
+        project_id: str,
+        progress_pct: int,
+        stage_label: str,
+        eta_seconds: Optional[int] = None,
+    ) -> None:
         with self._lock:
             entry = self._entries.get(project_id)
             if not entry or entry.status != "processing":
                 return
             pct = max(0, min(99, int(progress_pct)))
             entry.progress_pct = pct
-            entry.stage_label = stage_label
-            if entry.started_at and pct >= 8:
+            entry.stage_label = sanitize_db_text(stage_label)
+            if eta_seconds is not None:
+                entry.eta_seconds = max(1, int(eta_seconds))
+            elif entry.started_at and pct >= 8:
                 elapsed = max(1.0, time.time() - entry.started_at)
                 est_total = elapsed * (100.0 / pct)
-                remaining = max(1, int(round(est_total - elapsed)))
+                remaining = max(5, int(round(est_total - elapsed)))
                 # Blend with initial estimate early on so ETA doesn't spike wildly
                 if pct < 25:
-                    init_rem = max(1, int(entry.initial_eta_seconds * (1.0 - pct / 100.0)))
-                    remaining = int(round(0.5 * remaining + 0.5 * init_rem))
+                    init_rem = max(5, int(entry.initial_eta_seconds * (1.0 - pct / 100.0)))
+                    remaining = max(5, int(round(0.5 * remaining + 0.5 * init_rem)))
                 entry.eta_seconds = remaining
 
     def cancel(self, project_id: str) -> str:

@@ -1,23 +1,55 @@
 """SQLAlchemy 2.0 engine, session management, and idempotent startup schema sync."""
 
 import logging
+from pathlib import Path
 from typing import Any, Generator
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, create_engine, inspect, text
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, create_engine, event, inspect, text
+from sqlalchemy.exc import IllegalStateChangeError, OperationalError
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.core.config import settings
+from app.core.config import BACKEND_ROOT, settings
 
 logger = logging.getLogger(__name__)
+
+
+def sanitize_db_text(value: str | None) -> str:
+    """Strip PostgreSQL-illegal NUL (0x00) bytes from text before DB persistence or logging."""
+    if not value:
+        return ""
+    return value.replace("\x00", "")
+
+
+def sanitize_db_value(value: Any) -> Any:
+    """Recursively strip NUL (0x00) bytes from strings, lists, tuples, and dicts."""
+    if isinstance(value, str):
+        return value.replace("\x00", "")
+    if isinstance(value, list):
+        return [sanitize_db_value(v) for v in value]
+    if isinstance(value, tuple):
+        return tuple(sanitize_db_value(v) for v in value)
+    if isinstance(value, dict):
+        return {sanitize_db_value(k): sanitize_db_value(v) for k, v in value.items()}
+    return value
 
 
 def create_db_engine(db_url: str | None = None):
     url = db_url or settings.effective_database_url
     kwargs: dict[str, Any] = {"pool_pre_ping": True}
     if url.startswith("sqlite"):
-        kwargs["connect_args"] = {"check_same_thread": False}
-    else:
-        kwargs["pool_recycle"] = 240
+        kwargs["connect_args"] = {"check_same_thread": False, "timeout": 30}
+        eng = create_engine(url, **kwargs)
+
+        @event.listens_for(eng, "connect")
+        def _set_sqlite_pragmas(dbapi_conn, _conn_record):
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL")
+            cur.execute("PRAGMA busy_timeout=30000")
+            cur.execute("PRAGMA synchronous=NORMAL")
+            cur.close()
+
+        return eng
+    kwargs["pool_recycle"] = 240
     return create_engine(url, **kwargs)
 
 
@@ -93,9 +125,46 @@ def ensure_schema_columns(target_engine: Any = None) -> list[str]:
     return added
 
 
+def init_db_with_fallback(target_engine: Any = None) -> tuple[Any, bool]:
+    """Run startup schema sync, falling back to local SQLite only when DEMO_LOCAL_MODE and LOCAL_DB_FALLBACK are enabled."""
+    global engine
+    eng = target_engine or engine
+    try:
+        ensure_schema_columns(eng)
+        with eng.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        return eng, False
+    except OperationalError as exc:
+        if settings.DEMO_LOCAL_MODE and settings.LOCAL_DB_FALLBACK and eng.dialect.name != "sqlite":
+            sqlite_cfg = Path(settings.LOCAL_SQLITE_PATH or "ai_dub.db")
+            sqlite_path = sqlite_cfg if sqlite_cfg.is_absolute() else (BACKEND_ROOT / sqlite_cfg)
+            sqlite_path.parent.mkdir(parents=True, exist_ok=True)
+            sqlite_url = f"sqlite:///{sqlite_path.as_posix()}"
+            logger.warning(
+                "[DB_FALLBACK] PostgreSQL unreachable (%s); falling back to local SQLite %s",
+                type(exc).__name__,
+                sqlite_path,
+            )
+            print(
+                f"[DB_FALLBACK] PostgreSQL unreachable ({type(exc).__name__}); falling back to local SQLite {sqlite_path}",
+                flush=True,
+            )
+            sqlite_engine = create_db_engine(sqlite_url)
+            ensure_schema_columns(sqlite_engine)
+            engine = sqlite_engine
+            SessionLocal.configure(bind=sqlite_engine)
+            return sqlite_engine, True
+        raise
+
+
 def get_db() -> Generator[Session, None, None]:
     db = SessionLocal()
     try:
         yield db
     finally:
-        db.close()
+        try:
+            db.close()
+        except IllegalStateChangeError:
+            pass
+        except Exception:
+            pass
