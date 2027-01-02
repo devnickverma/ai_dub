@@ -1,9 +1,6 @@
-# AI Audio & Video Dubbing Studio
+# AI Dub — Full-Stack AI Video Dubbing & PDF Narration Studio
 
-> **Status: Work in Progress / Pre-Main Verification (`dev` branch)**  
-> Colab GPU worker is currently stopped. Do not merge `dev` into `main` until the manual pre-commit checklist below is signed off.
-
-A multi-user, Bring-Your-Own-Key (BYOK) **AI Audio & Video Dubbing Studio** built with **Next.js**, **FastAPI**, **SQLAlchemy**, and **Neon Postgres / SQLite WAL**, featuring a frosted glassmorphic workspace.
+A multi-user, Bring-Your-Own-Key (BYOK) **AI Dub** studio for multilingual video dubbing, PDF video narration, Text-to-Speech, and Speech-to-Text, built with **Next.js 16.5**, **FastAPI**, **SQLAlchemy 2.0**, and **Neon Postgres / SQLite WAL**.
 
 ---
 
@@ -50,17 +47,21 @@ A multi-user, Bring-Your-Own-Key (BYOK) **AI Audio & Video Dubbing Studio** buil
 
 ## Screenshots
 
-| Landing Page | Login | Register |
+| Landing Page | Studio Dashboard | Project Library & Queue |
 | :---: | :---: | :---: |
-| ![Landing](docs/screenshots/01-landing.png) | ![Login](docs/screenshots/02-login.png) | ![Register](docs/screenshots/03-register.png) |
+| ![Landing](docs/screenshots/01-landing.png) | ![Dashboard](docs/screenshots/04-dashboard.png) | ![Library](docs/screenshots/05-library.png) |
 
-| Dashboard | Project Library & Queue | PDF Narration Studio |
+| PDF Narration Studio | Video Dubbing Studio | Text-to-Speech Studio |
 | :---: | :---: | :---: |
-| ![Dashboard](docs/screenshots/04-dashboard.png) | ![Library](docs/screenshots/05-library.png) | ![PDF Studio](docs/screenshots/06-pdf-studio.png) |
+| ![PDF Studio](docs/screenshots/06-pdf-studio.png) | ![Video Studio](docs/screenshots/07-video-studio.png) | ![TTS Studio](docs/screenshots/08-tts-studio.png) |
 
-| Video Dubbing Studio | API Keys & Colab Setup |
+| Speech-to-Text Studio | Voice Demos Lab | API Keys & Colab Setup |
+| :---: | :---: | :---: |
+| ![STT Studio](docs/screenshots/09-stt-studio.png) | ![Voice Demos](docs/screenshots/10-voices.png) | ![Settings](docs/screenshots/11-settings.png) |
+
+| Sign-In | Registration |
 | :---: | :---: |
-| ![Video Studio](docs/screenshots/07-video-studio.png) | ![Settings](docs/screenshots/08-settings.png) |
+| ![Login](docs/screenshots/02-login.png) | ![Register](docs/screenshots/03-register.png) |
 
 ---
 
@@ -76,28 +77,35 @@ ai_dub/
 │   │   ├── schemas/          # Pydantic request/response schemas
 │   │   └── services/         # gemini, deepgram, colab_worker, dubbing, separation, subtitle, video, job_queue
 │   ├── scripts/              # generate_voice_samples.py
-│   └── tests/                # Pytest suite (51 tests)
-├── frontend/                 # Next.js (App Router, TypeScript) + Tailwind CSS v4
+│   └── tests/                # Pytest suite (65 tests)
+├── frontend/                 # Next.js 16.5 (App Router, TypeScript) + Tailwind CSS v4
 │   ├── public/
 │   │   ├── brand/            # Static ai-dub-logo.png
 │   │   └── voice-samples/    # 32 Aura-2 + 12 Flux + 20 Flux Expressivity MP3 demos
 │   └── src/
-│       ├── app/              # /, /login, /register, /dashboard, /library, /studio/{pdf,video,tts,stt,voices}, /settings, /usage
+│       ├── app/              # 16 App Router pages (/, /login, /register, /dashboard, /library, /studio/*, /settings, /usage)
 │       └── components/       # AppShell, AuthProvider, ColabSetupActions, MediaPreviewModal, VoicePreviewProvider
 ├── colab-worker/             # server.py, worker_server.py, index_tts2_worker.ipynb, sync_colab_notebook.py
-└── docs/screenshots/         # UI captures
+└── docs/screenshots/         # Fresh 1440x900 UI captures
 ```
 
 ---
 
-## Local Setup & Run Commands
+## Local Setup & Run Commands ("Drop in `.env` and Run")
 
 ### Prerequisites
-- Python 3.10+
+- Python 3.11+
 - Node.js 20+
 - `ffmpeg` and `ffprobe` on `PATH`
 
-### Standard Run (Neon Postgres + `LOCAL_DEMO_QUALITY=1`)
+### 1. Copy Environment Templates
+```bash
+cp backend/.env.example backend/.env
+cp frontend/.env.example frontend/.env.local
+```
+Fill in `DATABASE_URL` (or set `DEMO_LOCAL_MODE=1` and `USE_LOCAL_SQLITE=1` for instant local SQLite WAL), `JWT_SECRET`, and `MASTER_ENCRYPTION_KEY` in `backend/.env`. No manual SQL migration is required because `ensure_schema_columns()` synchronizes missing ORM columns automatically at startup.
+
+### 2. Standard Run (Neon Postgres + `LOCAL_DEMO_QUALITY=1`)
 ```bash
 # Backend
 cd backend
