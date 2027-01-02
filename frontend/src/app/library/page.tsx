@@ -143,7 +143,15 @@ export default function UnifiedLibraryPage() {
 
   const loadAll = useCallback(async () => {
     try {
-      const [pdfs, videos] = await Promise.all([api.listPdfProjects(), api.listVideoProjects()]);
+      const [pdfRes, videoRes] = await Promise.allSettled([
+        api.listPdfProjects(),
+        api.listVideoProjects(),
+      ]);
+      const pdfs = pdfRes.status === "fulfilled" ? pdfRes.value : [];
+      const videos = videoRes.status === "fulfilled" ? videoRes.value : [];
+      if (pdfRes.status === "rejected" && videoRes.status === "rejected") {
+        throw pdfRes.reason;
+      }
       pollFailCountRef.current = 0;
       setItems(toUnified(pdfs, videos));
       setErrorMsg(null);

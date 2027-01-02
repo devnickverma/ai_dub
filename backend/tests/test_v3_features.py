@@ -1220,3 +1220,35 @@ def test_pdf_cancel_no_nameerror_and_ffmpeg_threads1_retry(v3_ctx, tmp_path, mon
     assert calls[0][idx1 + 1] == "2" and calls[1][idx2 + 1] == "1"
 
 
+def test_list_video_projects_auth_and_200(v3_ctx, monkeypatch):
+    client, _SessionMaker, _storage_dir = v3_ctx
+
+    # 1. Unauthenticated request returns 401
+    r_unauth = client.get("/api/video/projects")
+    assert r_unauth.status_code == 401, r_unauth.text
+
+    # 2. Authenticated user gets 200 OK (empty list, then uploaded project)
+    _signup_and_add_keys(client, "vidlist_user", "vidlist@gmail.com")
+    r_empty = client.get("/api/video/projects")
+    assert r_empty.status_code == 200, r_empty.text
+    assert r_empty.json() == []
+
+    from app.services import dubbing_service
+
+    monkeypatch.setattr(
+        dubbing_service,
+        "probe_video_metadata",
+        lambda _p: {"duration_sec": 8.0, "width": 1280, "height": 720, "has_audio": True},
+    )
+    r_up = client.post(
+        "/api/video/projects",
+        files={"file": ("clip.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4")},
+        data={"title": "Clip One"},
+    )
+    assert r_up.status_code == 200, r_up.text
+    r_list = client.get("/api/video/projects")
+    assert r_list.status_code == 200, r_list.text
+    assert len(r_list.json()) == 1
+    assert r_list.json()[0]["title"] == "Clip One"
+
+
