@@ -44,6 +44,8 @@ tmp/
 # Secrets & environment
 .env
 .env.*
+!.env.example
+!**/.env.example
 .env.local
 .ai_dub_jwt_secret
 backend/.env
@@ -70,3 +72,6 @@ Thumbs.db
 .agents/
 .agent/
 skills-lock.json
+
+# Academic report, diagrams & office deliverables (keep locally only)
+Major Report/
