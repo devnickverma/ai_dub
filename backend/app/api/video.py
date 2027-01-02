@@ -1176,21 +1176,45 @@ def list_video_projects(
         .all()
     )
     out: list[VideoProjectSummaryOut] = []
+    dirty = False
     for p in projects:
         meta = storage_service.load_video_meta(current_user.id, p.id) or {}
         final_ready = storage_service.get_final_dubbed_video_path(current_user.id, p.id, must_exist=False).is_file()
         seg_count = db.query(ScriptSegment).filter(ScriptSegment.project_id == p.id).count()
         qinfo = job_queue.get_status(p.id)
-        src_path = storage_service.get_source_video_path(current_user.id, p.id)
-        f_size = src_path.stat().st_size if src_path.is_file() else None
+        try:
+            src_path = storage_service.get_source_video_path(current_user.id, p.id)
+            f_size = src_path.stat().st_size if src_path.is_file() else None
+            source_present = True
+        except HTTPException:
+            src_path = None
+            f_size = None
+            source_present = False
         dur_s = meta.get("duration_sec")
         tgt_lang = meta.get("target_language", "EN")
         eng = meta.get("tts_engine", "cloud_deepgram")
-        desc = (
-            f"{round(float(dur_s))}s video dubbed to {tgt_lang}"
-            if (final_ready and dur_s)
-            else (f"{round(float(dur_s))}s source video ready for dubbing" if dur_s else "Uploaded video project")
-        )
+        if not source_present and not final_ready:
+            desc = "Source video missing on server (ephemeral storage reset)"
+        else:
+            desc = (
+                f"{round(float(dur_s))}s video dubbed to {tgt_lang}"
+                if (final_ready and dur_s)
+                else (f"{round(float(dur_s))}s source video ready for dubbing" if dur_s else "Uploaded video project")
+            )
+        if qinfo is None and p.status in ("pending", "queued", "processing", "generating"):
+            if final_ready:
+                p.status = "completed"
+                p.completed_at = p.completed_at or datetime.now(timezone.utc)
+                q_status = "completed"
+                stage_lbl: Optional[str] = "Ready"
+            else:
+                p.status = "stopped"
+                q_status = "cancelled"
+                stage_lbl = "Interrupted (server restarted)"
+            dirty = True
+        else:
+            q_status = qinfo["status"] if qinfo else ("completed" if final_ready else ("cancelled" if p.status == "stopped" else "idle"))
+            stage_lbl = qinfo["stage_label"] if qinfo else ("Ready" if final_ready else ("Interrupted" if p.status == "stopped" else None))
         out.append(
             VideoProjectSummaryOut(
                 id=p.id,
@@ -1207,20 +1231,18 @@ def list_video_projects(
                 has_audio=bool(meta.get("has_audio", True)),
                 video_ready=final_ready,
                 segment_count=seg_count,
-                queue_status=(
-                    qinfo["status"]
-                    if qinfo
-                    else (p.status if p.status in ("pending", "queued", "processing", "generating") else ("completed" if final_ready else "idle"))
-                ),
+                queue_status=q_status,
                 queue_position=qinfo["queue_position"] if qinfo else None,
                 progress_pct=qinfo["progress_pct"] if qinfo else (100 if final_ready else 0),
-                stage_label=qinfo["stage_label"] if qinfo else ("Ready" if final_ready else None),
+                stage_label=stage_lbl,
                 eta_seconds=qinfo["eta_seconds"] if qinfo else None,
                 error=qinfo["error"] if qinfo else None,
                 created_at=p.created_at,
                 completed_at=p.completed_at,
             )
         )
+    if dirty:
+        db.commit()
     return out
 
 

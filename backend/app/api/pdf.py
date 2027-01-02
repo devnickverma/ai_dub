@@ -12,6 +12,7 @@ from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.responses import FileResponse, Response
+from sqlalchemy import func
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
@@ -1287,14 +1288,8 @@ def list_pdf_projects(
         .all()
     )
     out: list[PdfProjectSummaryOut] = []
+    dirty = False
     for p in projects:
-        try:
-            pdf_path = storage_service.get_pdf_path(current_user.id, p.id)
-            page_count = pdf_service.get_pdf_page_count(pdf_path)
-            f_size = pdf_path.stat().st_size if pdf_path.is_file() else None
-        except HTTPException:
-            page_count = 0
-            f_size = None
         gen_count = (
             db.query(PdfPage)
             .filter(PdfPage.project_id == p.id, PdfPage.audio_url.is_not(None))
@@ -1305,10 +1300,33 @@ def list_pdf_projects(
             .filter(PdfPage.project_id == p.id, PdfPage.narration_script.is_not(None))
             .count()
         )
+        try:
+            pdf_path = storage_service.get_pdf_path(current_user.id, p.id)
+            page_count = pdf_service.get_pdf_page_count(pdf_path)
+            f_size = pdf_path.stat().st_size if pdf_path.is_file() else None
+        except HTTPException:
+            max_page = db.query(func.max(PdfPage.page_number)).filter(PdfPage.project_id == p.id).scalar() or 0
+            pages_row_count = db.query(PdfPage).filter(PdfPage.project_id == p.id).count()
+            page_count = max(int(max_page), pages_row_count, gen_count, script_count)
+            f_size = None
         jstate = _PROJECT_JOBS.get(p.id) or {}
         final_ready = storage_service.get_final_video_path(current_user.id, p.id, must_exist=False).is_file()
         qinfo = job_queue.get_status(p.id)
-        is_active = bool(qinfo and qinfo["status"] in ("pending", "processing"))
+        if qinfo is None and p.status in ("pending", "queued", "processing", "generating"):
+            if final_ready:
+                p.status = "completed"
+                p.completed_at = p.completed_at or datetime.now(timezone.utc)
+                q_status = "completed"
+                stage_lbl: Optional[str] = "Ready"
+            else:
+                p.status = "stopped"
+                q_status = "cancelled"
+                stage_lbl = "Interrupted (server restarted)"
+            dirty = True
+        else:
+            q_status = qinfo["status"] if qinfo else ("completed" if final_ready else ("cancelled" if p.status == "stopped" else "idle"))
+            stage_lbl = qinfo["stage_label"] if qinfo else ("Ready" if final_ready else ("Interrupted" if p.status == "stopped" else None))
+        is_active = bool(q_status in ("pending", "processing"))
         total_p = int(jstate.get("total_pages") or page_count)
         scripts_done = max(int(jstate.get("scripts_done", 0)), script_count) if is_active else script_count
         audio_done = max(int(jstate.get("audio_done", 0)), gen_count) if is_active else gen_count
@@ -1331,20 +1349,18 @@ def list_pdf_projects(
                 audio_done=audio_done,
                 clips_done=clips_done,
                 total_pages=total_p,
-                queue_status=(
-                    qinfo["status"]
-                    if qinfo
-                    else (p.status if p.status in ("pending", "queued", "processing", "generating") else ("completed" if final_ready else "idle"))
-                ),
+                queue_status=q_status,
                 queue_position=qinfo["queue_position"] if qinfo else None,
                 progress_pct=qinfo["progress_pct"] if qinfo else (100 if final_ready else 0),
-                stage_label=qinfo["stage_label"] if qinfo else ("Ready" if final_ready else None),
+                stage_label=stage_lbl,
                 eta_seconds=qinfo["eta_seconds"] if qinfo else None,
                 error=qinfo["error"] if qinfo else None,
                 created_at=p.created_at,
                 completed_at=p.completed_at,
             )
         )
+    if dirty:
+        db.commit()
     return out
 
 

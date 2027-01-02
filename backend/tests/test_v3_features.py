@@ -1284,13 +1284,15 @@ def test_pdf_generate_persists_processing_and_completed_at(v3_ctx, monkeypatch):
     assert r_up.json()["completed_at"] is None
 
     def fake_enqueue(project_id, job_type, initial_eta_seconds, coro_factory, on_cancel_cb=None):
-        return QueuedJobEntry(
+        entry = QueuedJobEntry(
             project_id=project_id,
             job_type=job_type,
             initial_eta_seconds=initial_eta_seconds,
             coro_factory=coro_factory,
             on_cancel_cb=on_cancel_cb,
         )
+        job_queue._entries[project_id] = entry
+        return entry
 
     monkeypatch.setattr(job_queue, "enqueue", fake_enqueue)
     r_gen = client.post(f"/api/pdf/projects/{pid}/generate", json={"start_page": 1, "end_page": 1})
@@ -1306,8 +1308,80 @@ def test_pdf_generate_persists_processing_and_completed_at(v3_ctx, monkeypatch):
     assert r_list.status_code == 200, r_list.text
     row = next(x for x in r_list.json() if x["id"] == pid)
     assert row["status"] == "processing"
-    assert row["queue_status"] == "processing"
+    assert row["queue_status"] == "pending"
     assert row["completed_at"] is None
+
+
+def test_ephemeral_storage_missing_does_not_404_lists_or_delete(v3_ctx, monkeypatch):
+    client, SessionMaker, storage_dir = v3_ctx
+    from app.models.entities import PdfPage, Project
+    from app.services import dubbing_service
+
+    _signup_and_add_keys(client, "eph_user", "eph@gmail.com")
+
+    monkeypatch.setattr(
+        dubbing_service,
+        "probe_video_metadata",
+        lambda _p: {"duration_sec": 12.0, "width": 1280, "height": 720, "has_audio": True},
+    )
+    r_vup = client.post(
+        "/api/video/projects",
+        files={"file": ("eph_clip.mp4", b"\x00\x00\x00\x18ftypmp42", "video/mp4")},
+        data={"title": "Ephemeral Video"},
+    )
+    assert r_vup.status_code == 200, r_vup.text
+    vid = r_vup.json()["id"]
+
+    # Simulate Render ephemeral wipe: delete all files for the video project on disk
+    import shutil
+    for p_dir in (storage_dir / "users").glob(f"*/projects/{vid}"):
+        shutil.rmtree(p_dir, ignore_errors=True)
+
+    r_vlist = client.get("/api/video/projects")
+    assert r_vlist.status_code == 200, r_vlist.text
+    v_rows = [x for x in r_vlist.json() if x["id"] == vid]
+    assert len(v_rows) == 1
+    assert v_rows[0]["video_ready"] is False
+
+    r_vdel = client.delete(f"/api/video/projects/{vid}")
+    assert r_vdel.status_code == 200, r_vdel.text
+    assert r_vdel.json() == {"deleted": True}
+
+    # PDF project with persisted pdf_pages rows and missing disk PDF
+    doc = pymupdf.open()
+    for i in range(1, 4):
+        pg = doc.new_page()
+        pg.insert_text((72, 72), f"Page {i}")
+    r_pup = client.post(
+        "/api/pdf/projects",
+        files={"file": ("eph.pdf", doc.tobytes(), "application/pdf")},
+        data={"title": "Ephemeral PDF"},
+    )
+    assert r_pup.status_code == 200, r_pup.text
+    pid = r_pup.json()["id"]
+
+    with SessionMaker() as sess:
+        for i in range(1, 4):
+            sess.add(PdfPage(project_id=pid, page_number=i, status="ready", audio_url=f"/tmp/p{i}.wav"))
+        proj = sess.query(Project).filter(Project.id == pid).first()
+        proj.status = "processing"
+        sess.commit()
+
+    for p_dir in (storage_dir / "users").glob(f"*/projects/{pid}"):
+        shutil.rmtree(p_dir, ignore_errors=True)
+
+    r_plist = client.get("/api/pdf/projects")
+    assert r_plist.status_code == 200, r_plist.text
+    p_rows = [x for x in r_plist.json() if x["id"] == pid]
+    assert len(p_rows) == 1
+    assert p_rows[0]["page_count"] == 3
+    assert p_rows[0]["generated_pages_count"] == 3
+    assert p_rows[0]["queue_status"] == "cancelled"
+
+    r_pdel = client.delete(f"/api/pdf/projects/{pid}")
+    assert r_pdel.status_code == 200, r_pdel.text
+    assert r_pdel.json() == {"deleted": True}
+
 
 
 
