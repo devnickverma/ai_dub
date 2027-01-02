@@ -40,6 +40,7 @@ interface UnifiedItem {
   error: string | null;
   ready: boolean;
   createdAt: string;
+  completedAt?: string | null;
   scriptsDone?: number;
   audioDone?: number;
   clipsDone?: number;
@@ -71,6 +72,11 @@ function modeLabel(eng: string | undefined): string {
   return "Colab GPU";
 }
 
+function isActiveQueueStatus(status: string | null | undefined): boolean {
+  const s = (status || "").toLowerCase();
+  return s === "pending" || s === "queued" || s === "processing" || s === "generating" || s === "running";
+}
+
 function formatTimestamp(iso: string): string {
   const d = new Date(iso);
   return d.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" }) +
@@ -98,6 +104,7 @@ function toUnified(pdfs: PdfProjectSummaryOut[], videos: VideoProjectSummaryOut[
       error: p.error ?? null,
       ready: qst === "completed",
       createdAt: p.created_at,
+      completedAt: p.completed_at ?? null,
       scriptsDone: p.scripts_done ?? 0,
       audioDone: p.audio_done ?? p.generated_pages_count ?? 0,
       clipsDone: p.clips_done ?? 0,
@@ -124,6 +131,7 @@ function toUnified(pdfs: PdfProjectSummaryOut[], videos: VideoProjectSummaryOut[
       error: v.error ?? null,
       ready: v.video_ready,
       createdAt: v.created_at,
+      completedAt: v.completed_at ?? null,
     });
   }
   out.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
@@ -171,7 +179,7 @@ export default function UnifiedLibraryPage() {
   }, [loadAll]);
 
   const hasActiveJobs = useMemo(
-    () => items.some((i) => i.queueStatus === "pending" || i.queueStatus === "processing"),
+    () => items.some((i) => isActiveQueueStatus(i.queueStatus)),
     [items]
   );
 
@@ -281,7 +289,7 @@ export default function UnifiedLibraryPage() {
   const filtered = useMemo(() => {
     return items.filter((it) => {
       if (typeFilter !== "all" && it.kind !== typeFilter) return false;
-      if (statusTab === "active") return it.queueStatus === "pending" || it.queueStatus === "processing";
+      if (statusTab === "active") return isActiveQueueStatus(it.queueStatus);
       if (statusTab === "completed") return it.ready || it.queueStatus === "completed";
       if (statusTab === "stopped_failed") return it.queueStatus === "cancelled" || it.queueStatus === "failed";
       return true;
@@ -385,9 +393,9 @@ export default function UnifiedLibraryPage() {
           <div className="space-y-3">
             {filtered.map((item) => {
               const itemKey = `${item.kind}-${item.id}`;
-              const isProc = item.queueStatus === "processing";
-              const isPend = item.queueStatus === "pending";
-              const isAct = isProc || isPend;
+              const isAct = isActiveQueueStatus(item.queueStatus);
+              const isPend = item.queueStatus === "pending" || item.queueStatus === "queued";
+              const isProc = isAct && !isPend;
               const etaTxt = formatEta(item.etaSeconds);
               const openHref = item.kind === "pdf" ? `/studio/pdf?project=${item.id}` : `/studio/video?project=${item.id}`;
               const editHref = item.kind === "pdf" ? `/studio/pdf/${item.id}/edit` : `/studio/video/${item.id}/edit`;
@@ -475,7 +483,7 @@ export default function UnifiedLibraryPage() {
                         <p className="text-xs text-[var(--text-muted)] mt-0.5">{item.description}</p>
                         <div className="text-[11px] font-mono text-[var(--text-muted)] mt-1">
                           {item.metaLine} &bull; Uploaded {formatTimestamp(item.createdAt)}
-                          {item.ready ? ` • Completed ${formatTimestamp(item.createdAt)}` : ""}
+                          {item.ready ? ` • Completed ${formatTimestamp(item.completedAt || item.createdAt)}` : ""}
                         </div>
                       </div>
                     </div>

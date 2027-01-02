@@ -1252,3 +1252,62 @@ def test_list_video_projects_auth_and_200(v3_ctx, monkeypatch):
     assert r_list.json()[0]["title"] == "Clip One"
 
 
+def test_list_video_projects_prod_env_no_colab(v3_ctx, monkeypatch):
+    client, _SessionMaker, _storage_dir = v3_ctx
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "DEMO_LOCAL_MODE", False)
+    _signup_and_add_keys(client, "prod_vid_user", "prodvid@gmail.com")
+
+    r_empty = client.get("/api/video/projects")
+    assert r_empty.status_code == 200, r_empty.text
+    assert r_empty.json() == []
+
+
+def test_pdf_generate_persists_processing_and_completed_at(v3_ctx, monkeypatch):
+    client, SessionMaker, _storage_dir = v3_ctx
+    from app.models.entities import Project
+    from app.services.job_queue import QueuedJobEntry, job_queue
+
+    _signup_and_add_keys(client, "pdf_prog_user", "pdfprog@gmail.com")
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 72), "Page 1 text for progress verification.")
+    pdf_bytes = doc.tobytes()
+    r_up = client.post(
+        "/api/pdf/projects",
+        files={"file": ("prog.pdf", pdf_bytes, "application/pdf")},
+        data={"title": "Progress Test PDF"},
+    )
+    assert r_up.status_code == 200, r_up.text
+    pid = r_up.json()["id"]
+    assert r_up.json()["completed_at"] is None
+
+    def fake_enqueue(project_id, job_type, initial_eta_seconds, coro_factory, on_cancel_cb=None):
+        return QueuedJobEntry(
+            project_id=project_id,
+            job_type=job_type,
+            initial_eta_seconds=initial_eta_seconds,
+            coro_factory=coro_factory,
+            on_cancel_cb=on_cancel_cb,
+        )
+
+    monkeypatch.setattr(job_queue, "enqueue", fake_enqueue)
+    r_gen = client.post(f"/api/pdf/projects/{pid}/generate", json={"start_page": 1, "end_page": 1})
+    assert r_gen.status_code == 202, r_gen.text
+
+    with SessionMaker() as sess:
+        proj = sess.query(Project).filter(Project.id == pid).first()
+        assert proj is not None
+        assert proj.status == "processing"
+        assert proj.completed_at is None
+
+    r_list = client.get("/api/pdf/projects")
+    assert r_list.status_code == 200, r_list.text
+    row = next(x for x in r_list.json() if x["id"] == pid)
+    assert row["status"] == "processing"
+    assert row["queue_status"] == "processing"
+    assert row["completed_at"] is None
+
+
+

@@ -1,6 +1,7 @@
 """Phase 5 Video Dubbing Studio API routes (4-stage parallel pipeline + Range streaming)."""
 
 import asyncio
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -1057,6 +1058,15 @@ async def _run_video_dub_job(
         )
         storage_service.save_video_meta(user_id, project_id, meta)
 
+        def _mark_video_terminal(sess: Session, next_status: str, completed_ts: Optional[datetime]) -> None:
+            proj = sess.query(Project).filter(Project.id == project_id).first()
+            if proj is not None:
+                proj.status = next_status
+                proj.completed_at = completed_ts
+                sess.commit()
+
+        await _run_db_op(app_overrides, lambda sess: _mark_video_terminal(sess, "completed", datetime.now(timezone.utc)))
+
         state["state"] = "completed"
         state["stage"] = "Ready"
         state["percent"] = 100
@@ -1065,11 +1075,31 @@ async def _run_video_dub_job(
         state["error"] = None
         _cleanup_video_scratch(user_id, project_id)
     except JobCancelledError:
+        try:
+            await _run_db_op(
+                app_overrides,
+                lambda sess: (
+                    setattr(sess.query(Project).filter(Project.id == project_id).first(), "status", "stopped"),
+                    sess.commit(),
+                ),
+            )
+        except Exception:
+            pass
         state["state"] = "cancelled"
         state["stage"] = "Stopped"
         state["error"] = None
         raise
     except Exception as exc:
+        try:
+            await _run_db_op(
+                app_overrides,
+                lambda sess: (
+                    setattr(sess.query(Project).filter(Project.id == project_id).first(), "status", "failed"),
+                    sess.commit(),
+                ),
+            )
+        except Exception:
+            pass
         print(f"[VIDEO_DUB] project={project_id} failed: {type(exc).__name__}: {exc!r}", flush=True)
         state["state"] = "failed"
         state["stage"] = "Failed"
@@ -1177,13 +1207,18 @@ def list_video_projects(
                 has_audio=bool(meta.get("has_audio", True)),
                 video_ready=final_ready,
                 segment_count=seg_count,
-                queue_status=qinfo["status"] if qinfo else ("completed" if final_ready else "idle"),
+                queue_status=(
+                    qinfo["status"]
+                    if qinfo
+                    else (p.status if p.status in ("pending", "queued", "processing", "generating") else ("completed" if final_ready else "idle"))
+                ),
                 queue_position=qinfo["queue_position"] if qinfo else None,
                 progress_pct=qinfo["progress_pct"] if qinfo else (100 if final_ready else 0),
                 stage_label=qinfo["stage_label"] if qinfo else ("Ready" if final_ready else None),
                 eta_seconds=qinfo["eta_seconds"] if qinfo else None,
                 error=qinfo["error"] if qinfo else None,
                 created_at=p.created_at,
+                completed_at=p.completed_at,
             )
         )
     return out
@@ -1371,6 +1406,10 @@ async def generate_dubbed_video(
     meta["target_language"] = req.target_language
     meta["bg_volume"] = req.bg_volume
     storage_service.save_video_meta(current_user.id, project.id, meta)
+
+    project.status = "processing"
+    project.completed_at = None
+    db.commit()
 
     init_eta = estimate_initial_eta("video", dur_est, req.tts_engine)
 

@@ -513,7 +513,9 @@ async def _run_generate_video_job(
         if cache_valid and cached_prof is not None:
             doc_profile = cached_prof
         else:
-            samples = pdf_service.sample_pdf_pages_for_profile(pdf_path, start_page, end_page)
+            samples = await asyncio.to_thread(
+                pdf_service.sample_pdf_pages_for_profile, pdf_path, start_page, end_page
+            )
             doc_profile = await gemini_service.profile_document(
                 api_key=gemini_key,
                 samples=samples,
@@ -533,31 +535,34 @@ async def _run_generate_video_job(
         )
 
         # ── Prepare page metadata & JPEGs ──
-        page_ctx: dict[int, dict[str, Any]] = {}
-        for page_num in page_nums:
-            page, _ = _get_or_extract_page(db, user_id, project_id, page_num, commit=False)
-            meta = _get_page_meta_segment(db, project_id, page_num)
-            m = _decode_page_meta(meta)
-            user_skipped = page_num in skip_page_set
-            user_skipped = page_num in skip_page_set
-            raw_status = page.status
-            retrying_failed_script = retry_failed_only and raw_status == "skipped_reader_failed"
-            retrying_failed_tts = retry_failed_only and raw_status == "failed_tts"
-            _, _, is_spread = pdf_service.get_page_layout_info(pdf_path, page_num)
-            page_ctx[page_num] = {
-                "raw_text": (page.raw_text or "").strip(),
-                "is_double_spread": is_spread,
-                "script": "" if (user_skipped or retrying_failed_script) else (page.narration_script or "").strip(),
-                "duration_sec": float(page.duration_sec or 0.0),
-                "model_used": m["model_used"],
-                "status": "skipped" if user_skipped else ("pending" if (retrying_failed_script or retrying_failed_tts) else raw_status),
-                "skipped": True if user_skipped else (False if (retrying_failed_script or retrying_failed_tts) else (m["skipped"] or raw_status == "skipped")),
-                "skip_reason": "user_skip" if user_skipped else (None if (retrying_failed_script or retrying_failed_tts) else m["skip_reason"]),
-                "user_skipped": user_skipped,
-                "dg_breaks_applied": m["dg_breaks_applied"],
-                "audio_rebuilt": False,
-            }
-        db.commit()
+        def _prepare_initial_page_ctx() -> dict[int, dict[str, Any]]:
+            ctx_map: dict[int, dict[str, Any]] = {}
+            for page_num in page_nums:
+                page, _ = _get_or_extract_page(db, user_id, project_id, page_num, commit=False)
+                meta = _get_page_meta_segment(db, project_id, page_num)
+                m = _decode_page_meta(meta)
+                user_skipped = page_num in skip_page_set
+                raw_status = page.status
+                retrying_failed_script = retry_failed_only and raw_status == "skipped_reader_failed"
+                retrying_failed_tts = retry_failed_only and raw_status == "failed_tts"
+                _, _, is_spread = pdf_service.get_page_layout_info(pdf_path, page_num)
+                ctx_map[page_num] = {
+                    "raw_text": (page.raw_text or "").strip(),
+                    "is_double_spread": is_spread,
+                    "script": "" if (user_skipped or retrying_failed_script) else (page.narration_script or "").strip(),
+                    "duration_sec": float(page.duration_sec or 0.0),
+                    "model_used": m["model_used"],
+                    "status": "skipped" if user_skipped else ("pending" if (retrying_failed_script or retrying_failed_tts) else raw_status),
+                    "skipped": True if user_skipped else (False if (retrying_failed_script or retrying_failed_tts) else (m["skipped"] or raw_status == "skipped")),
+                    "skip_reason": "user_skip" if user_skipped else (None if (retrying_failed_script or retrying_failed_tts) else m["skip_reason"]),
+                    "user_skipped": user_skipped,
+                    "dg_breaks_applied": m["dg_breaks_applied"],
+                    "audio_rebuilt": False,
+                }
+            db.commit()
+            return ctx_map
+
+        page_ctx: dict[int, dict[str, Any]] = await asyncio.to_thread(_prepare_initial_page_ctx)
         _close_bg_session(db, gen)
         db, gen = None, None
 
@@ -1062,21 +1067,58 @@ async def _run_generate_video_job(
         else:
             vtt_path.unlink(missing_ok=True)
 
+        def _mark_project_terminal(next_status: str, completed_ts: Optional[datetime]) -> None:
+            t_db, t_gen = _open_bg_session(app_overrides)
+            try:
+                proj = t_db.query(Project).filter(Project.id == project_id).first()
+                if proj is not None:
+                    proj.status = next_status
+                    if completed_ts is not None:
+                        proj.completed_at = completed_ts
+                    t_db.commit()
+            finally:
+                _close_bg_session(t_db, t_gen)
+
+        done_at = datetime.now(timezone.utc)
+        await asyncio.to_thread(_mark_project_terminal, "completed", done_at)
+
         state["state"] = "completed"
         state["stage"] = "Ready"
         state["percent"] = 100
         state["video_stale"] = False
         state["video_duration_sec"] = total_dur
-        state["video_updated_at"] = datetime.now(timezone.utc)
+        state["video_updated_at"] = done_at
         state["error"] = None
         for fp in work_dir.glob("concat*"):
             fp.unlink(missing_ok=True)
     except JobCancelledError:
+        try:
+            t_db, t_gen = _open_bg_session(app_overrides)
+            try:
+                proj = t_db.query(Project).filter(Project.id == project_id).first()
+                if proj is not None:
+                    proj.status = "stopped"
+                    t_db.commit()
+            finally:
+                _close_bg_session(t_db, t_gen)
+        except Exception:
+            pass
         state["state"] = "cancelled"
         state["stage"] = "Stopped"
         state["error"] = None
         raise
     except Exception as exc:
+        try:
+            t_db, t_gen = _open_bg_session(app_overrides)
+            try:
+                proj = t_db.query(Project).filter(Project.id == project_id).first()
+                if proj is not None:
+                    proj.status = "failed"
+                    t_db.commit()
+            finally:
+                _close_bg_session(t_db, t_gen)
+        except Exception:
+            pass
         safe_err = sanitize_db_text(f"{type(exc).__name__}: {exc!r}")
         print(f"[VIDEO_JOB] project={project_id} failed: {safe_err}", flush=True)
         state["state"] = "failed"
@@ -1289,13 +1331,18 @@ def list_pdf_projects(
                 audio_done=audio_done,
                 clips_done=clips_done,
                 total_pages=total_p,
-                queue_status=qinfo["status"] if qinfo else ("completed" if final_ready else "idle"),
+                queue_status=(
+                    qinfo["status"]
+                    if qinfo
+                    else (p.status if p.status in ("pending", "queued", "processing", "generating") else ("completed" if final_ready else "idle"))
+                ),
                 queue_position=qinfo["queue_position"] if qinfo else None,
                 progress_pct=qinfo["progress_pct"] if qinfo else (100 if final_ready else 0),
                 stage_label=qinfo["stage_label"] if qinfo else ("Ready" if final_ready else None),
                 eta_seconds=qinfo["eta_seconds"] if qinfo else None,
                 error=qinfo["error"] if qinfo else None,
                 created_at=p.created_at,
+                completed_at=p.completed_at,
             )
         )
     return out
@@ -1429,6 +1476,10 @@ async def generate_project_video(
             "error": None,
         }
     )
+
+    project.status = "processing"
+    project.completed_at = None
+    db.commit()
 
     init_eta = estimate_initial_eta("pdf", end_p - start_p + 1)
 

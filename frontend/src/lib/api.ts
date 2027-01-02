@@ -140,6 +140,7 @@ export interface PdfProjectSummaryOut {
   eta_seconds?: number | null;
   error?: string | null;
   created_at: string;
+  completed_at?: string | null;
 }
 
 export interface PdfPageSummaryOut {
@@ -793,6 +794,7 @@ export interface VideoProjectSummaryOut {
   eta_seconds?: number | null;
   error?: string | null;
   created_at: string;
+  completed_at?: string | null;
 }
 
 export interface VideoSegmentOut {

@@ -39,6 +39,7 @@ class PdfProjectSummaryOut(BaseModel):
     eta_seconds: Optional[int] = None
     error: Optional[str] = None
     created_at: datetime
+    completed_at: Optional[datetime] = None
 
 
 class PdfPageSummaryOut(BaseModel):
